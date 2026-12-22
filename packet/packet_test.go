@@ -21,8 +21,8 @@ func TestBuildClientHelloRecord_ChromeAuto(t *testing.T) {
 	if record[0] != 0x16 {
 		t.Errorf("expected TLS record type 0x16, got 0x%02x", record[0])
 	}
-	if record[1] != 0x03 || record[2] != 0x03 {
-		t.Errorf("expected record version 0x0303 (VersionTLS12), got 0x%02x%02x", record[1], record[2])
+	if record[1] != 0x03 || record[2] != 0x01 {
+		t.Errorf("expected record version 0x0301 (VersionTLS10), got 0x%02x%02x", record[1], record[2])
 	}
 	if !bytes.Contains(record, []byte(host)) {
 		t.Errorf("record does not contain SNI hostname %q", host)
@@ -269,4 +269,44 @@ func TestTCPHeaderParsing(t *testing.T) {
 	}
 
 	t.Logf("TCP header parsing tests passed")
+}
+
+func TestTCPPayloadLen_TruncatedCapture(t *testing.T) {
+	raw := make([]byte, 128)
+	raw[0] = 0x45 // IPv4, 20-byte header
+	SetIPv4TotalLen(raw, 1500)
+	raw[32] = 0x50 // 20-byte TCP header
+	if got := TCPPayloadLen(raw); got != 1460 {
+		t.Fatalf("TCPPayloadLen(truncated) = %d, want 1460", got)
+	}
+}
+
+func TestRecalculateIPv4AndTCPChecksums_Valid(t *testing.T) {
+	raw := make([]byte, 40)
+	raw[0] = 0x45
+	raw[9] = 6
+	copy(raw[12:16], []byte{192, 168, 1, 10})
+	copy(raw[16:20], []byte{1, 1, 1, 1})
+	raw[20], raw[21] = 0xC0, 0x01
+	raw[22], raw[23] = 0x01, 0xBB
+	raw[32] = 0x50
+	raw[33] = 0x18 // PSH|ACK
+
+	// Test odd payload length to exercise trailing-byte checksum path.
+	pkt := SetTCPPayload(raw, []byte("hello"))
+	RecalculateIPv4AndTCPChecksums(pkt)
+
+	if got := finishChecksum(accumulateChecksum(0, pkt[:20])); got != 0 {
+		t.Fatalf("IPv4 header checksum verification failed: got 0x%04x, want 0", got)
+	}
+	var pseudo [12]byte
+	copy(pseudo[0:4], pkt[12:16])
+	copy(pseudo[4:8], pkt[16:20])
+	pseudo[9] = 6
+	pseudo[10], pseudo[11] = byte(len(pkt[20:])>>8), byte(len(pkt[20:]))
+	sum := accumulateChecksum(0, pseudo[:])
+	sum = accumulateChecksum(sum, pkt[20:])
+	if got := finishChecksum(sum); got != 0 {
+		t.Fatalf("TCP checksum verification failed: got 0x%04x, want 0", got)
+	}
 }

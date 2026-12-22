@@ -7,22 +7,31 @@ package proxy
 
 import (
 	"context"
+	crand "crypto/rand"
 	"fmt"
 	"io"
 	"log"
+	mrand "math/rand/v2"
 	"net"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"sni-spoofing-go/config"
 	"sni-spoofing-go/injection"
 	"sni-spoofing-go/network"
 	"sni-spoofing-go/packet"
+
+	utls "github.com/refraction-networking/utls"
 )
 
-const firstClientHelloTimeout = 10 * time.Second
-
-const StartReadyTimeout = 15 * time.Second
+const (
+	firstClientHelloTimeout = 10 * time.Second
+	halfCloseDrainTimeout   = 10 * time.Second
+	maxConcurrentConns      = 512
+	StartReadyTimeout       = 15 * time.Second
+)
 
 // Options controls one proxy run. Zero values are fine for booleans; the
 // caller must pick sensible defaults for durations and counts (see the CLI's
@@ -63,6 +72,15 @@ type Ready struct {
 // once the listener is bound (or immediately on a start-up error).
 func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Ready) error {
 	logger := opts.logger()
+
+	fakeTemplates, err := buildFakeTemplates(cfg.FakeSNI, cfg.UTLSClientHello)
+	if err != nil {
+		wrapped := fmt.Errorf("ClientHello build: %w", err)
+		if ready != nil {
+			ready <- Ready{Err: wrapped}
+		}
+		return wrapped
+	}
 
 	interfaceIPv4 := network.GetDefaultInterfaceIPv4(cfg.ConnectIP)
 	if interfaceIPv4 == "" {
@@ -108,8 +126,14 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Rea
 		return fmt.Errorf("failed to listen: %w", err)
 	}
 	defer listener.Close()
+
+	var fatalInjectorErr atomic.Pointer[error]
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case err := <-injectorErr:
+			fatalInjectorErr.Store(&err)
+		}
 		_ = listener.Close()
 		fakeInjector.Close()
 	}()
@@ -121,59 +145,94 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Rea
 		ready <- Ready{ListenAddr: listener.Addr().String()}
 	}
 
+	sem := make(chan struct{}, maxConcurrentConns)
+	var acceptBackoff time.Duration
+
 	for {
 		incomingSock, err := listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
-			select {
-			case err := <-injectorErr:
-				return fmt.Errorf("injector: %w", err)
-			default:
+			if errPtr := fatalInjectorErr.Load(); errPtr != nil {
+				return fmt.Errorf("injector: %w", *errPtr)
 			}
 			if !opts.Quiet {
 				logger.Printf("error: accept error: %v", err)
 			}
+			if acceptBackoff == 0 {
+				acceptBackoff = 5 * time.Millisecond
+			} else if acceptBackoff < time.Second {
+				acceptBackoff = min(acceptBackoff*2, time.Second)
+			}
+			select {
+			case <-time.After(acceptBackoff):
+			case <-ctx.Done():
+				return nil
+			}
 			continue
 		}
+		acceptBackoff = 0
 
 		if tc, ok := incomingSock.(*net.TCPConn); ok {
 			tc.SetKeepAlive(true)
 			tc.SetKeepAlivePeriod(11 * time.Second)
 		}
 
-		go handleConnection(incomingSock, cfg, interfaceIPv4, cfg.FakeSNI, fakeInjector, opts)
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			_ = incomingSock.Close()
+			return nil
+		}
+
+		go func() {
+			defer func() { <-sem }()
+			handleConnection(ctx, incomingSock, cfg, interfaceIPv4, fakeTemplates, fakeInjector, opts)
+		}()
 	}
 }
 
 func handleConnection(
+	ctx context.Context,
 	incomingSock net.Conn,
 	cfg *config.Config,
 	interfaceIPv4 string,
-	fakeSNI string,
+	fakeTemplates [][]byte,
 	fakeInjector injection.TCPInjector,
 	opts Options,
 ) {
 	logger := opts.logger()
-	defer func() {
-		if r := recover(); r != nil {
-			if !opts.Quiet {
-				logger.Printf("error: panic in handle: %v", r)
-			}
+	var (
+		outgoingSock net.Conn
+		conn         *injection.FakeInjectiveConnection
+		monitoring   bool
+		outSockRef   atomic.Pointer[net.Conn]
+	)
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = incomingSock.Close()
+		if p := outSockRef.Load(); p != nil {
+			_ = (*p).Close()
 		}
+	})
+	defer func() {
+		stopCancel()
+		if r := recover(); r != nil && !opts.Quiet {
+			logger.Printf("error: panic in handle: %v", r)
+		}
+		if monitoring && conn != nil {
+			stopMonitoring(fakeInjector, conn)
+		}
+		if outgoingSock != nil {
+			_ = outgoingSock.Close()
+		}
+		_ = incomingSock.Close()
 	}()
 
-	fakeData, err := buildFakeClientHello(fakeSNI, cfg.UTLSClientHello)
-	if err != nil {
-		if !opts.Quiet {
-			logger.Printf("error: ClientHello build: %v", err)
-		}
-		incomingSock.Close()
-		return
-	}
+	fakeData := cloneFakeClientHello(fakeTemplates)
 
-	outgoingSock, conn, _, err := dialOutgoing(
+	var err error
+	outgoingSock, conn, _, err = dialOutgoing(
 		interfaceIPv4, cfg.ConnectIP, cfg.ConnectPort,
 		fakeData, "wrong_seq", opts.FakeRepeat, opts.FakeDelay, opts.FragmentDelay, incomingSock, fakeInjector,
 	)
@@ -181,7 +240,11 @@ func handleConnection(
 		if !opts.Quiet {
 			logger.Printf("error: failed to connect to %s:%d: %v", cfg.ConnectIP, cfg.ConnectPort, err)
 		}
-		incomingSock.Close()
+		return
+	}
+	monitoring = true
+	outSockRef.Store(&outgoingSock)
+	if ctx.Err() != nil {
 		return
 	}
 
@@ -202,31 +265,32 @@ func handleConnection(
 			if !opts.Quiet {
 				logger.Printf("warn: proxy: injector aborted handshake")
 			}
-			stopMonitoring(fakeInjector, conn)
-			closePair(outgoingSock, incomingSock)
 			return
 		}
 		if msg != "fake_data_ack_recv" {
 			if !opts.Quiet {
 				logger.Printf("warn: unexpected t2a msg: %q", msg)
 			}
-			stopMonitoring(fakeInjector, conn)
-			closePair(outgoingSock, incomingSock)
 			return
 		}
 	case <-timer.C:
 		if !opts.Quiet {
 			logger.Printf("warn: proxy: ACK timeout after %v", opts.AckTimeout)
 		}
-		stopMonitoring(fakeInjector, conn)
-		closePair(outgoingSock, incomingSock)
+		return
+	case <-ctx.Done():
 		return
 	}
 
 	stopMonitoring(fakeInjector, conn)
+	monitoring = false
 
 	if opts.FakeDelay > 0 {
-		time.Sleep(opts.FakeDelay)
+		select {
+		case <-time.After(opts.FakeDelay):
+		case <-ctx.Done():
+			return
+		}
 	}
 
 	if opts.EnableFragment {
@@ -234,35 +298,82 @@ func handleConnection(
 			if !opts.Quiet {
 				logger.Printf("error: ClientHello fragment: %v", err)
 			}
-			closePair(outgoingSock, incomingSock)
 			return
 		}
 	}
 
+	type halfCloser interface{ CloseWrite() error }
 	done := make(chan struct{}, 2)
 	go func() {
 		defer func() { done <- struct{}{} }()
 		relay(outgoingSock, incomingSock)
+		if hc, ok := outgoingSock.(halfCloser); ok {
+			_ = hc.CloseWrite()
+		}
+		_ = outgoingSock.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
 	}()
 	go func() {
 		defer func() { done <- struct{}{} }()
 		relay(incomingSock, outgoingSock)
+		if hc, ok := incomingSock.(halfCloser); ok {
+			_ = hc.CloseWrite()
+		}
+		_ = incomingSock.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
 	}()
 
 	<-done
-	closePair(outgoingSock, incomingSock)
 	<-done
 }
 
-func buildFakeClientHello(fakeSNI, utlsName string) ([]byte, error) {
-	if packet.IsLegacyUTLS(utlsName) {
-		return packet.BuildLegacyClientHelloRecord(fakeSNI)
+func buildFakeTemplates(fakeSNI, utlsName string) ([][]byte, error) {
+	var snis []string
+	for _, part := range strings.Split(fakeSNI, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			snis = append(snis, s)
+		}
 	}
-	clientHelloID, err := packet.ParseClientHelloID(utlsName)
-	if err != nil {
-		return nil, err
+	if len(snis) == 0 {
+		snis = []string{fakeSNI}
 	}
-	return packet.BuildClientHelloRecord(fakeSNI, clientHelloID)
+	legacy := packet.IsLegacyUTLS(utlsName)
+	var clientHelloID utls.ClientHelloID
+	if !legacy {
+		id, err := packet.ParseClientHelloID(utlsName)
+		if err != nil {
+			return nil, err
+		}
+		clientHelloID = id
+	}
+	templates := make([][]byte, 0, len(snis))
+	for _, sni := range snis {
+		var (
+			rec []byte
+			err error
+		)
+		if legacy {
+			rec, err = packet.BuildLegacyClientHelloRecord(sni)
+		} else {
+			rec, err = packet.BuildClientHelloRecord(sni, clientHelloID)
+		}
+		if err != nil {
+			return nil, err
+		}
+		templates = append(templates, rec)
+	}
+	return templates, nil
+}
+
+func cloneFakeClientHello(templates [][]byte) []byte {
+	tpl := templates[0]
+	if len(templates) > 1 {
+		tpl = templates[mrand.IntN(len(templates))]
+	}
+	out := make([]byte, len(tpl))
+	copy(out, tpl)
+	if len(out) >= 43 {
+		_, _ = crand.Read(out[11:43])
+	}
+	return out
 }
 
 func forwardFragmentedClientHello(incoming, outgoing net.Conn, delay time.Duration, sniChunkBytes int, logEachFragment, logSummary bool, logger *log.Logger) error {
@@ -282,6 +393,10 @@ func forwardFragmentedClientHello(incoming, outgoing net.Conn, delay time.Durati
 	if tc, ok := outgoing.(*net.TCPConn); ok {
 		tcpFrag = tc
 	}
+	if err := outgoing.SetWriteDeadline(time.Now().Add(firstClientHelloTimeout)); err != nil {
+		return err
+	}
+	defer func() { _ = outgoing.SetWriteDeadline(time.Time{}) }()
 	return packet.WriteClientHelloFragments(outgoing, frags, delay, tcpFrag, logEachFragment)
 }
 
@@ -296,9 +411,7 @@ func nonEmptyFragments(frags [][]byte) int {
 }
 
 func relay(dst, src net.Conn) {
-	const bufSize = 65575
-	buf := make([]byte, bufSize)
-	_, _ = io.CopyBuffer(dst, src, buf)
+	_, _ = io.Copy(dst, src)
 }
 
 func stopMonitoring(fakeInjector injection.TCPInjector, conn *injection.FakeInjectiveConnection) {
@@ -306,9 +419,4 @@ func stopMonitoring(fakeInjector injection.TCPInjector, conn *injection.FakeInje
 	conn.Monitor = false
 	conn.Mu.Unlock()
 	fakeInjector.UnregisterConn(conn)
-}
-
-func closePair(a, b net.Conn) {
-	a.Close()
-	b.Close()
 }

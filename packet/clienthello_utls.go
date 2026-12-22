@@ -11,7 +11,7 @@ import (
 func recordHeaderHandshakeTLS13Client(fragmentLen int) [5]byte {
 	var h [5]byte
 	h[0] = 22
-	v := utls.VersionTLS12
+	v := utls.VersionTLS10
 	h[1] = byte(v >> 8)
 	h[2] = byte(v)
 	h[3] = byte(fragmentLen >> 8)

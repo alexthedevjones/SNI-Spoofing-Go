@@ -21,7 +21,10 @@ func injectWrongSeqClientHello(nicMTU int, template []byte, conn *FakeInjectiveC
 		return fmt.Errorf("empty FakeData")
 	}
 
-	baseWrongSeq := (uint32(conn.SynSeq) + 1 - uint32(total)) & 0xffffffff
+	conn.Mu.Lock()
+	synSeq := conn.SynSeq
+	conn.Mu.Unlock()
+	baseWrongSeq := (uint32(synSeq) + 1 - uint32(total)) & 0xffffffff
 	baseIdent := uint16(0)
 	if packet.IPVersion(template) == 4 {
 		baseIdent = packet.IPv4Ident(template)
@@ -51,8 +54,12 @@ func injectWrongSeqClientHello(nicMTU int, template []byte, conn *FakeInjectiveC
 			packet.SetTCPFlag(pkt, "psh", false)
 		}
 		if packet.IPVersion(pkt) == 4 {
-			packet.SetIPv4Ident(pkt, (baseIdent+1+uint16(chunkIdx))&0xffff)
-			packet.ClearIPv4DontFragment(pkt)
+			if baseIdent != 0 {
+				packet.SetIPv4Ident(pkt, (baseIdent+1+uint16(chunkIdx))&0xffff)
+			}
+			if nicMTU > 0 && len(pkt) > nicMTU {
+				packet.ClearIPv4DontFragment(pkt)
+			}
 		}
 		chunkIdx++
 

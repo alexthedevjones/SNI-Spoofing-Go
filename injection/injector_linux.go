@@ -144,7 +144,6 @@ func newNFQueueFakeTcpInjector(interfaceIP string, connectIPv4s []string, connec
 		return nil, fmt.Errorf("marked route: %w", err)
 	}
 
-	
 	maxQLen := nfqueueMaxQueueLenFromSysctl()
 	if maxQLen > 0 {
 		log.Printf("nfqueue: max queue %d", maxQLen)
@@ -157,7 +156,6 @@ func newNFQueueFakeTcpInjector(interfaceIP string, connectIPv4s []string, connec
 	}
 	nf, err := nfqueue.Open(&cfg)
 	if err != nil {
-		
 		f.cleanupMarkedRoute()
 		syscall.Close(fd)
 		cancel()
@@ -169,14 +167,15 @@ func newNFQueueFakeTcpInjector(interfaceIP string, connectIPv4s []string, connec
 	} else if rcv < desiredNetlinkRcvBuf {
 		log.Printf("nfqueue: recv buffer %d", rcv)
 	}
+	f.nf = nf
+
 	if err := f.setupIptables(); err != nil {
 		nf.Close()
-			f.cleanupMarkedRoute()
+		f.cleanupMarkedRoute()
 		syscall.Close(fd)
 		cancel()
 		return nil, fmt.Errorf("failed to setup iptables: %w", err)
 	}
-f.nf = nf
 
 	return f, nil
 }
@@ -211,8 +210,7 @@ func nfqueueMaxQueueLenFromSysctl() uint32 {
 	return v
 }
 
-// maxIPv4DatagramLen is the maximum IPv4 total length (16-bit length field). NFQUEUE copy
-// length is not exposed as a separate sysctl; this matches the protocol maximum.
+// maxIPv4DatagramLen caps the NFQUEUE userspace copy to IPv4+TCP headers (max 60+60=120 bytes).
 func maxIPv4DatagramLen() uint32 {
 	return 128
 }

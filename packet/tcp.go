@@ -194,20 +194,20 @@ func TCPPayload(raw []byte) []byte {
 }
 
 func TCPPayloadLen(raw []byte) int {
-ipHdrLen := IPHeaderLen(raw)
-tcpHdrLen := TCPDataOffset(raw)
-if ipHdrLen < 20 || tcpHdrLen < 20 {
-return 0
-}
-if IPVersion(raw) == 4 {
-if total := int(IPv4TotalLen(raw)); total >= ipHdrLen+tcpHdrLen {
-return total - ipHdrLen - tcpHdrLen
-}
-}
-if n := len(raw) - ipHdrLen - tcpHdrLen; n > 0 {
-return n
-}
-return 0
+	ipHdrLen := IPHeaderLen(raw)
+	tcpHdrLen := TCPDataOffset(raw)
+	if ipHdrLen < 20 || tcpHdrLen < 20 {
+		return 0
+	}
+	if IPVersion(raw) == 4 {
+		if total := int(IPv4TotalLen(raw)); total >= ipHdrLen+tcpHdrLen {
+			return total - ipHdrLen - tcpHdrLen
+		}
+	}
+	if n := len(raw) - ipHdrLen - tcpHdrLen; n > 0 {
+		return n
+	}
+	return 0
 }
 
 // SetTCPPayload replaces the TCP payload; returns a new slice or nil if headers are invalid.

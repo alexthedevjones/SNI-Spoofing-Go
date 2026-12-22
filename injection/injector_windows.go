@@ -87,6 +87,7 @@ func (f *FakeTcpInjector) Start() error {
 	f.wd = wd
 	close(f.injectorReady)
 
+	var backoff time.Duration
 	for {
 		var addr godivert.Address
 		n, err := f.wd.Recv(f.recvBuf, &addr)
@@ -95,8 +96,15 @@ func (f *FakeTcpInjector) Start() error {
 				return nil
 			}
 			log.Printf("WinDivert recv error: %v", err)
+			if backoff == 0 {
+				backoff = 10 * time.Millisecond
+			} else if backoff < 250*time.Millisecond {
+				backoff = min(backoff*2, 250*time.Millisecond)
+			}
+			time.Sleep(backoff)
 			continue
 		}
+		backoff = 0
 		if n == 0 {
 			continue
 		}
@@ -139,17 +147,18 @@ func (f *FakeTcpInjector) runFakeInjection(rawCopy []byte, addr *godivert.Addres
 
 	time.Sleep(1 * time.Millisecond)
 
-	if !conn.IsMonitoring() {
+	conn.Mu.Lock()
+	if !conn.Monitor {
+		conn.Mu.Unlock()
 		return
 	}
-
 	if conn.BypassMethod != "wrong_seq" {
 		log.Printf("not implemented bypass method: %s", conn.BypassMethod)
-		conn.Mu.Lock()
 		conn.AbortUnexpectedCloseLocked()
 		conn.Mu.Unlock()
 		return
 	}
+	conn.Mu.Unlock()
 
 	repeat := conn.FakeRepeat
 	if repeat < 1 {
@@ -398,8 +407,8 @@ func (f *FakeTcpInjector) RegisterConn(conn *FakeInjectiveConnection) {
 }
 
 func (f *FakeTcpInjector) UnregisterConn(conn *FakeInjectiveConnection) {
-	f.Connections.Delete(conn.ID)
-	f.byLocalPort.Delete(conn.SrcPort)
+	f.Connections.CompareAndDelete(conn.ID, conn)
+	f.byLocalPort.CompareAndDelete(conn.SrcPort, conn)
 }
 
 func (f *FakeTcpInjector) bindObservedTuple(conn *FakeInjectiveConnection, srcIP string, srcPort uint16) {
@@ -421,8 +430,8 @@ func (f *FakeTcpInjector) bindObservedTuple(conn *FakeInjectiveConnection, srcIP
 		DstIP:   conn.DstIP,
 		DstPort: conn.DstPort,
 	}
-	f.Connections.Delete(oldID)
-	f.byLocalPort.Delete(oldPort)
+	f.Connections.CompareAndDelete(oldID, conn)
+	f.byLocalPort.CompareAndDelete(oldPort, conn)
 	f.Connections.Store(conn.ID, conn)
 	f.byLocalPort.Store(srcPort, conn)
 }

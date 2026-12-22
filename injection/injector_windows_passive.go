@@ -74,6 +74,7 @@ func (f *passiveWinDivertInjector) Start() error {
 	log.Printf("injector: WinDivert passive ready")
 	close(f.injectorReady)
 
+	var backoff time.Duration
 	for {
 		var addr godivert.Address
 		n, err := f.sniff.Recv(f.recvBuf, &addr)
@@ -82,8 +83,15 @@ func (f *passiveWinDivertInjector) Start() error {
 				return nil
 			}
 			log.Printf("WinDivert passive recv error: %v", err)
+			if backoff == 0 {
+				backoff = 10 * time.Millisecond
+			} else if backoff < 250*time.Millisecond {
+				backoff = min(backoff*2, 250*time.Millisecond)
+			}
+			time.Sleep(backoff)
 			continue
 		}
+		backoff = 0
 		if n == 0 {
 			continue
 		}
@@ -114,8 +122,8 @@ func (f *passiveWinDivertInjector) RegisterConn(conn *FakeInjectiveConnection) {
 }
 
 func (f *passiveWinDivertInjector) UnregisterConn(conn *FakeInjectiveConnection) {
-	f.Connections.Delete(conn.ID)
-	f.byLocalPort.Delete(conn.SrcPort)
+	f.Connections.CompareAndDelete(conn.ID, conn)
+	f.byLocalPort.CompareAndDelete(conn.SrcPort, conn)
 }
 
 func (f *passiveWinDivertInjector) sendPacket(raw []byte) error {
@@ -320,16 +328,18 @@ func (f *passiveWinDivertInjector) runFakeInjection(rawCopy []byte, conn *FakeIn
 
 	time.Sleep(1 * time.Millisecond)
 
-	if !conn.IsMonitoring() {
+	conn.Mu.Lock()
+	if !conn.Monitor {
+		conn.Mu.Unlock()
 		return
 	}
 	if conn.BypassMethod != "wrong_seq" {
 		log.Printf("not implemented bypass method: %s", conn.BypassMethod)
-		conn.Mu.Lock()
 		conn.AbortUnexpectedCloseLocked()
 		conn.Mu.Unlock()
 		return
 	}
+	conn.Mu.Unlock()
 
 	repeat := conn.FakeRepeat
 	if repeat < 1 {

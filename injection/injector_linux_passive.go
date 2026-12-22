@@ -3,6 +3,7 @@
 package injection
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -70,6 +71,9 @@ func newPassiveFakeTcpInjector(interfaceIP string, connectIPv4s []string, connec
 		return cleanup(fmt.Errorf("passive Linux injector supports Ethernet-like interfaces only; %s has hardware address length %d", iface.Name, len(iface.HardwareAddr)))
 	}
 
+	if rcv := netlinkRecvBufFromSysctl(); rcv > 0 {
+		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, rcv)
+	}
 	tv := unix.NsecToTimeval((100 * time.Millisecond).Nanoseconds())
 	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv)
 	if err := attachPassiveHostFilter(fd, connectIPv4s[0]); err != nil {
@@ -133,6 +137,7 @@ func interfaceByIPv4(localIPv4 string) (*net.Interface, error) {
 func (f *passiveFakeTcpInjector) Start() error {
 	close(f.injectorReady)
 	buf := make([]byte, 65536)
+	var backoff time.Duration
 	for {
 		if f.ctx.Err() != nil {
 			return nil
@@ -146,8 +151,15 @@ func (f *passiveFakeTcpInjector) Start() error {
 				return nil
 			}
 			log.Printf("passive recv: %v", err)
+			if backoff == 0 {
+				backoff = 10 * time.Millisecond
+			} else if backoff < 250*time.Millisecond {
+				backoff = min(backoff*2, 250*time.Millisecond)
+			}
+			time.Sleep(backoff)
 			continue
 		}
+		backoff = 0
 		if n <= 0 {
 			continue
 		}
@@ -176,8 +188,8 @@ func (f *passiveFakeTcpInjector) RegisterConn(conn *FakeInjectiveConnection) {
 }
 
 func (f *passiveFakeTcpInjector) UnregisterConn(conn *FakeInjectiveConnection) {
-	f.Connections.Delete(conn.ID)
-	f.byLocalPort.Delete(conn.SrcPort)
+	f.Connections.CompareAndDelete(conn.ID, conn)
+	f.byLocalPort.CompareAndDelete(conn.SrcPort, conn)
 }
 
 func (f *passiveFakeTcpInjector) onFrame(frame []byte) {
@@ -246,17 +258,15 @@ func attachPassiveHostFilter(fd int, connectIP string) error {
 
 func (f *passiveFakeTcpInjector) captureLinkHeader(frame []byte) {
 	f.linkHdrMu.RLock()
-	have := f.linkHdr != nil
+	same := bytes.Equal(f.linkHdr, frame[:ethernetHeaderLen])
 	f.linkHdrMu.RUnlock()
-	if have {
+	if same {
 		return
 	}
 	hdr := make([]byte, ethernetHeaderLen)
 	copy(hdr, frame[:ethernetHeaderLen])
 	f.linkHdrMu.Lock()
-	if f.linkHdr == nil {
-		f.linkHdr = hdr
-	}
+	f.linkHdr = hdr
 	f.linkHdrMu.Unlock()
 }
 

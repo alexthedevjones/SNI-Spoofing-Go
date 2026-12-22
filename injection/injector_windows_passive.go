@@ -211,8 +211,8 @@ func (f *passiveWinDivertInjector) bindObservedTuple(conn *FakeInjectiveConnecti
 		DstIP:   conn.DstIP,
 		DstPort: conn.DstPort,
 	}
-	f.Connections.Delete(oldID)
-	f.byLocalPort.Delete(oldPort)
+	f.Connections.CompareAndDelete(oldID, conn)
+	f.byLocalPort.CompareAndDelete(oldPort, conn)
 	f.Connections.Store(conn.ID, conn)
 	f.byLocalPort.Store(srcPort, conn)
 }
@@ -257,12 +257,12 @@ func (f *passiveWinDivertInjector) onInboundPacket(raw []byte, conn *FakeInjecti
 		return
 	}
 
-	if flags.ACK && !flags.SYN && !flags.RST && conn.FakeInjectInProgress.Load() && !conn.FakeSent.Load() {
+	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeInjectInProgress.Load() && !conn.FakeSent.Load() {
 		conn.PostFakeAckObserved.Store(true)
 		return
 	}
 
-	if flags.ACK && !flags.SYN && !flags.RST && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
+	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
 		strict := postFakeInboundStrictOK(seqNum, ackNum, conn)
 		if !strict && !postFakeInboundPermissiveOK(flags) {
 			f.onUnexpectedPacket(raw, conn, fmt.Sprintf("unexpected inbound after fake seq=%d ack=%d synAck=%d syn=%d strict=%v", seqNum, ackNum, conn.SynAckSeq, conn.SynSeq, strict))

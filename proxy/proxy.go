@@ -28,7 +28,7 @@ import (
 
 const (
 	firstClientHelloTimeout = 10 * time.Second
-	halfCloseDrainTimeout   = 10 * time.Second
+	halfCloseDrainTimeout   = 2 * time.Second
 	maxConcurrentConns      = 512
 	StartReadyTimeout       = 15 * time.Second
 )
@@ -372,6 +372,9 @@ func cloneFakeClientHello(templates [][]byte) []byte {
 	copy(out, tpl)
 	if len(out) >= 43 {
 		_, _ = crand.Read(out[11:43])
+	}
+	if len(out) >= 76 && out[43] == 32 {
+		_, _ = crand.Read(out[44:76])
 	}
 	return out
 }

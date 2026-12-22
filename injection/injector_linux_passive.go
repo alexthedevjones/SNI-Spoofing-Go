@@ -334,12 +334,12 @@ func (f *passiveFakeTcpInjector) onInboundPacket(raw []byte, conn *FakeInjective
 		return
 	}
 
-	if flags.ACK && !flags.SYN && !flags.RST && conn.FakeInjectInProgress.Load() && !conn.FakeSent.Load() {
+	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeInjectInProgress.Load() && !conn.FakeSent.Load() {
 		conn.PostFakeAckObserved.Store(true)
 		return
 	}
 
-	if flags.ACK && !flags.SYN && !flags.RST && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
+	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
 		strict := postFakeInboundStrictOK(seqNum, ackNum, conn)
 		if !strict && !postFakeInboundPermissiveOK(flags) {
 			f.onUnexpectedPacket(raw, conn, fmt.Sprintf("unexpected inbound after fake seq=%d ack=%d synAck=%d syn=%d strict=%v", seqNum, ackNum, conn.SynAckSeq, conn.SynSeq, strict))

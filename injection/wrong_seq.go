@@ -54,11 +54,16 @@ func injectWrongSeqClientHello(nicMTU int, template []byte, conn *FakeInjectiveC
 			packet.SetTCPFlag(pkt, "psh", false)
 		}
 		if packet.IPVersion(pkt) == 4 {
-			if baseIdent != 0 {
-				packet.SetIPv4Ident(pkt, (baseIdent+1+uint16(chunkIdx))&0xffff)
-			}
-			if nicMTU > 0 && len(pkt) > nicMTU {
+			allowFrag := len(pkt) > 1280 || (nicMTU > 0 && len(pkt) > nicMTU)
+			if allowFrag {
 				packet.ClearIPv4DontFragment(pkt)
+			}
+			if baseIdent != 0 || allowFrag {
+				ident := (baseIdent + 1 + uint16(chunkIdx)) & 0xffff
+				if ident == 0 {
+					ident = 1
+				}
+				packet.SetIPv4Ident(pkt, ident)
 			}
 		}
 		chunkIdx++

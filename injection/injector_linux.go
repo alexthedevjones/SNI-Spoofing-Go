@@ -522,14 +522,14 @@ func (f *FakeTcpInjector) onInboundPacket(id uint32, raw []byte, conn *FakeInjec
 		return
 	}
 
-	if flags.ACK && !flags.SYN && !flags.RST && conn.FakeInjectInProgress.Load() && !conn.FakeSent.Load() {
+	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeInjectInProgress.Load() && !conn.FakeSent.Load() {
 		conn.PostFakeAckObserved.Store(true)
 		f.nf.SetVerdict(id, nfqueue.NfAccept)
 		return
 	}
 
 	// CDNs differ on seq/ack fields after the wrong-seq fake; accept a strict match or a peer ACK.
-	if flags.ACK && !flags.SYN && !flags.RST && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
+	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
 		strict := postFakeInboundStrictOK(seqNum, ackNum, conn)
 		if !strict && !postFakeInboundPermissiveOK(flags) {
 			f.onUnexpectedPacket(id, raw, conn,

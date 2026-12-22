@@ -81,16 +81,15 @@ func dialOutgoing(
 	copy(raddr.Addr[:], rIP)
 
 	var done atomic.Bool
-	var timedOut atomic.Bool
 	timer := time.AfterFunc(windowsConnectTimeout, func() {
 		if done.CompareAndSwap(false, true) {
-			timedOut.Store(true)
 			_ = syscall.Closesocket(h)
 		}
 	})
 	e = syscall.Connect(h, raddr)
 	timer.Stop()
-	if !done.CompareAndSwap(false, true) && e == nil {
+	weOwnClose := done.CompareAndSwap(false, true)
+	if !weOwnClose {
 		e = fmt.Errorf("connect %s:%d: timed out", connectIP, connectPort)
 	}
 	if e != nil {
@@ -98,11 +97,8 @@ func dialOutgoing(
 		conn.Monitor = false
 		conn.Mu.Unlock()
 		fakeInjector.UnregisterConn(conn)
-		if !timedOut.Load() {
+		if weOwnClose {
 			closeSock()
-		}
-		if timedOut.Load() {
-			return nil, nil, 0, fmt.Errorf("connect %s:%d: timed out", connectIP, connectPort)
 		}
 		return nil, nil, 0, e
 	}

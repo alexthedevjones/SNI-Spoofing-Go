@@ -252,14 +252,14 @@ func (f *FakeTcpInjector) onInboundPacket(raw []byte, addr *godivert.Address, co
 		return
 	}
 
-	if flags.ACK && !flags.SYN && !flags.RST && conn.FakeInjectInProgress.Load() && !conn.FakeSent.Load() {
+	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeInjectInProgress.Load() && !conn.FakeSent.Load() {
 		conn.PostFakeAckObserved.Store(true)
 		_ = f.sendPacket(raw, addr)
 		return
 	}
 
 	// CDNs differ on seq/ack fields after the wrong-seq fake; accept a strict match or a peer ACK.
-	if flags.ACK && !flags.SYN && !flags.RST && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
+	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
 		strict := postFakeInboundStrictOK(seqNum, ackNum, conn)
 		permissive := postFakeInboundPermissiveOK(flags)
 		if !strict && !permissive {

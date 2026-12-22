@@ -31,7 +31,7 @@ func postFakeInboundStrictOK(seqNum, ackNum uint32, conn *FakeInjectiveConnectio
 
 // postFakeInboundPermissiveOK accepts any ACK-class reply from the peer after the fake (tuple already matched).
 func postFakeInboundPermissiveOK(f packet.TCPFlags) bool {
-	return f.ACK && !f.SYN && !f.RST
+	return f.ACK && !f.SYN && !f.RST && !f.FIN
 }
 
 // ackAcceptsPostFakeInbound returns true if the server's ack field is consistent with having

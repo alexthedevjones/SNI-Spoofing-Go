@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"time"
 )
 
@@ -168,7 +169,6 @@ func SplitClientHelloRecord(record []byte, sniChunkBytes int) [][]byte {
 func WriteClientHelloFragments(w io.Writer, frags [][]byte, delay time.Duration, tcp interface{ SetNoDelay(bool) error }, logEachFragment bool) error {
 	if tcp != nil {
 		_ = tcp.SetNoDelay(true)
-		defer func() { _ = tcp.SetNoDelay(false) }()
 	}
 	nFrag := 0
 	for _, p := range frags {
@@ -182,7 +182,13 @@ func WriteClientHelloFragments(w io.Writer, frags [][]byte, delay time.Duration,
 			continue
 		}
 		if sent > 0 && delay > 0 {
-			time.Sleep(delay)
+			minDelay := delay * 3 / 4
+			span := delay / 2
+			if span > 0 {
+				time.Sleep(minDelay + time.Duration(rand.Int64N(int64(span)+1)))
+			} else {
+				time.Sleep(delay)
+			}
 		}
 		sent++
 		if _, err := w.Write(p); err != nil {

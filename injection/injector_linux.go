@@ -144,13 +144,7 @@ func newNFQueueFakeTcpInjector(interfaceIP string, connectIPv4s []string, connec
 		return nil, fmt.Errorf("marked route: %w", err)
 	}
 
-	if err := f.setupIptables(); err != nil {
-		f.cleanupMarkedRoute()
-		syscall.Close(fd)
-		cancel()
-		return nil, fmt.Errorf("failed to setup iptables: %w", err)
-	}
-
+	
 	maxQLen := nfqueueMaxQueueLenFromSysctl()
 	if maxQLen > 0 {
 		log.Printf("nfqueue: max queue %d", maxQLen)
@@ -163,7 +157,7 @@ func newNFQueueFakeTcpInjector(interfaceIP string, connectIPv4s []string, connec
 	}
 	nf, err := nfqueue.Open(&cfg)
 	if err != nil {
-		f.cleanupIptables()
+		
 		f.cleanupMarkedRoute()
 		syscall.Close(fd)
 		cancel()
@@ -175,7 +169,14 @@ func newNFQueueFakeTcpInjector(interfaceIP string, connectIPv4s []string, connec
 	} else if rcv < desiredNetlinkRcvBuf {
 		log.Printf("nfqueue: recv buffer %d", rcv)
 	}
-	f.nf = nf
+	if err := f.setupIptables(); err != nil {
+		nf.Close()
+			f.cleanupMarkedRoute()
+		syscall.Close(fd)
+		cancel()
+		return nil, fmt.Errorf("failed to setup iptables: %w", err)
+	}
+f.nf = nf
 
 	return f, nil
 }
@@ -213,7 +214,7 @@ func nfqueueMaxQueueLenFromSysctl() uint32 {
 // maxIPv4DatagramLen is the maximum IPv4 total length (16-bit length field). NFQUEUE copy
 // length is not exposed as a separate sysctl; this matches the protocol maximum.
 func maxIPv4DatagramLen() uint32 {
-	return 0xFFFF
+	return 128
 }
 
 // netlinkRecvBufFromSysctl returns a recv buffer size capped by net.core.rmem_max so
@@ -302,20 +303,20 @@ func (f *FakeTcpInjector) setupIptables() error {
 	mark := fmt.Sprintf("0x%x", f.fwMark)
 	queueNum := fmt.Sprintf("%d", f.nfqueueNum)
 
-	if err := runCmd("iptables", "-I", "OUTPUT", "-p", "tcp",
+	if err := runCmd("iptables", "-w", "5", "-I", "OUTPUT", "-p", "tcp",
 		"-d", f.connectIP, "--dport", port,
 		"-m", "mark", "!", "--mark", mark,
-		"-j", "NFQUEUE", "--queue-num", queueNum); err != nil {
+		"-j", "NFQUEUE", "--queue-num", queueNum, "--queue-bypass"); err != nil {
 		return fmt.Errorf("iptables OUTPUT rule: %w", err)
 	}
 
-	if err := runCmd("iptables", "-I", "INPUT", "-p", "tcp",
+	if err := runCmd("iptables", "-w", "5", "-I", "INPUT", "-p", "tcp",
 		"-s", f.connectIP, "--sport", port,
-		"-j", "NFQUEUE", "--queue-num", queueNum); err != nil {
-		runCmd("iptables", "-D", "OUTPUT", "-p", "tcp",
+		"-j", "NFQUEUE", "--queue-num", queueNum, "--queue-bypass"); err != nil {
+		runCmd("iptables", "-w", "5", "-D", "OUTPUT", "-p", "tcp",
 			"-d", f.connectIP, "--dport", port,
 			"-m", "mark", "!", "--mark", mark,
-			"-j", "NFQUEUE", "--queue-num", queueNum)
+			"-j", "NFQUEUE", "--queue-num", queueNum, "--queue-bypass")
 		return fmt.Errorf("iptables INPUT rule: %w", err)
 	}
 
@@ -328,14 +329,14 @@ func (f *FakeTcpInjector) cleanupIptables() {
 	mark := fmt.Sprintf("0x%x", f.fwMark)
 	queueNum := fmt.Sprintf("%d", f.nfqueueNum)
 
-	runCmd("iptables", "-D", "OUTPUT", "-p", "tcp",
+	runCmd("iptables", "-w", "5", "-D", "OUTPUT", "-p", "tcp",
 		"-d", f.connectIP, "--dport", port,
 		"-m", "mark", "!", "--mark", mark,
-		"-j", "NFQUEUE", "--queue-num", queueNum)
+		"-j", "NFQUEUE", "--queue-num", queueNum, "--queue-bypass")
 
-	runCmd("iptables", "-D", "INPUT", "-p", "tcp",
+	runCmd("iptables", "-w", "5", "-D", "INPUT", "-p", "tcp",
 		"-s", f.connectIP, "--sport", port,
-		"-j", "NFQUEUE", "--queue-num", queueNum)
+		"-j", "NFQUEUE", "--queue-num", queueNum, "--queue-bypass")
 }
 
 func runCmd(name string, args ...string) error {
@@ -675,6 +676,6 @@ func (f *FakeTcpInjector) RegisterConn(conn *FakeInjectiveConnection) {
 }
 
 func (f *FakeTcpInjector) UnregisterConn(conn *FakeInjectiveConnection) {
-	f.Connections.Delete(conn.ID)
-	f.byLocalPort.Delete(conn.SrcPort)
+	f.Connections.CompareAndDelete(conn.ID, conn)
+	f.byLocalPort.CompareAndDelete(conn.SrcPort, conn)
 }

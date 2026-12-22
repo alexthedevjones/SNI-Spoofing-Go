@@ -34,7 +34,7 @@ If `-connect` is a hostname, the tool resolves it automatically. If it is an IP 
 
 ### Fake SNI and TLS fingerprint
 
-- `-fake-sni` specifies the decoy hostname that DPI should see.
+- `-fake-sni` specifies the decoy hostname that DPI should see. Accepts a comma-separated list to rotate across multiple decoys.
 - `-utls` selects the ClientHello fingerprint preset.
 
 Common presets:
@@ -66,8 +66,14 @@ fake-delay = 2ms
 ack-timeout = 2s
 injector = active
 enable-fragment = false
-fragment-delay = 500ms
+split-tls-record = false
+fragment-delay = 20ms
 sni-chunk = 3
+fake-ttl = 0
+fake-auto-ttl = 0
+fake-bad-checksum = false
+fake-bad-ts = false
+wrong-seq-offset = 0
 ```
 
 ## Common Flags
@@ -77,15 +83,21 @@ sni-chunk = 3
 | `-config` | `./config.ini` if available | Load INI config file |
 | `-listen` | none | Local address to accept client connections |
 | `-connect` | none | Upstream IP:port to connect through |
-| `-fake-sni` | hostname from `-connect` | Decoy SNI used in the fake ClientHello |
+| `-fake-sni` | hostname from `-connect` | Decoy SNI in the fake ClientHello (comma-separated list supported) |
 | `-injector` | `active` (`passive` on macOS) | Injector backend |
 | `-fake-repeat` | `1` | Number of fake ClientHello packets |
-| `-fake-delay` | `2ms` | Delay before forwarding real traffic |
+| `-fake-delay` | `2ms` | Delay before forwarding real traffic (jittered +/-25%) |
+| `-fake-ttl` | `0` | Fixed IPv4 TTL for fake packets (`0` = OS default) |
+| `-fake-auto-ttl` | `0` | Set fake packet TTL to inferred hop count minus `n` (`0` = off) |
+| `-fake-bad-checksum` | `false` | Corrupt TCP checksum on fake packets |
+| `-fake-bad-ts` | `false` | Corrupt TCP timestamp option on fake packets |
+| `-wrong-seq-offset` | `0` | Extra negative TCP sequence offset on fake packets |
 | `-ack-timeout` | `2s` | Max wait for server response after fake injection |
 | `-utls` | `firefox` | TLS fingerprint preset |
-| `-enable-fragment` | `false` | Split the real ClientHello into fragments |
-| `-fragment-delay` | `500ms` | Delay between fragmented writes |
-| `-sni-chunk` | `3` | Bytes per write when fragmentation is enabled |
+| `-enable-fragment` | `false` | Split the real ClientHello across TCP writes |
+| `-split-tls-record` | `false` | Split the real ClientHello into multiple TLS records across SNI |
+| `-fragment-delay` | `20ms` | Delay between fragmented writes |
+| `-sni-chunk` | `3` | Max SNI bytes per fragment write (`0` = whole hostname) |
 | `-test` | disabled | Run built-in method test matrix |
 
 ## Injector Modes
@@ -97,7 +109,7 @@ sni-chunk = 3
 
 Platform behavior:
 
-- **Linux:** `active` uses nfqueue + raw socket, `passive` uses AF_PACKET and link-layer writes.
+- **Linux:** `active` uses nfqueue + raw socket (with `xt_connbytes` handshake-only bypass when available, falling back to full-stream nfqueue), `passive` uses AF_PACKET with header-only BPF capture and link-layer writes.
 - **Windows:** `active` uses WinDivert reinjection, `passive` uses WinDivert sniff/send.
 - **macOS:** only `passive` is supported by BPF tap and link-layer writes.
 

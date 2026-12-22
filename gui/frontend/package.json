@@ -11,21 +11,21 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@fontsource/vazirmatn": "^5.0.20",
+    "@fontsource/vazirmatn": "^5.3.1",
     "svelte-i18n": "^4.0.1"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^6.0.0",
-    "@tsconfig/svelte": "^5.0.4",
-    "@types/node": "^20.17.0",
-    "svelte": "^5.0.0",
-    "svelte-check": "^4.0.5",
-    "tslib": "^2.7.0",
-    "typescript": "^5.6.3",
-    "vite": "^7.0.0",
-    "vitest": "^2.1.9"
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "@tsconfig/svelte": "^5.0.9",
+    "@types/node": "^22.0.0",
+    "svelte": "^5.63.0",
+    "svelte-check": "^4.8.2",
+    "tslib": "^2.9.1",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.5",
+    "vitest": "^5.1.2"
   },
   "overrides": {
-    "esbuild": "^0.25.0"
+    "esbuild": "^0.28.2"
   }
 }

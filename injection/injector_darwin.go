@@ -3,6 +3,7 @@
 package injection
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -116,7 +117,7 @@ func (f *FakeTcpInjector) Start() error {
 				return nil
 			}
 			log.Printf("bpf read: %v", err)
-			return nil
+			return fmt.Errorf("bpf read: %w", err)
 		}
 		if n <= 0 {
 			continue
@@ -146,8 +147,8 @@ func (f *FakeTcpInjector) RegisterConn(conn *FakeInjectiveConnection) {
 }
 
 func (f *FakeTcpInjector) UnregisterConn(conn *FakeInjectiveConnection) {
-	f.Connections.Delete(conn.ID)
-	f.byLocalPort.Delete(conn.SrcPort)
+	f.Connections.CompareAndDelete(conn.ID, conn)
+	f.byLocalPort.CompareAndDelete(conn.SrcPort, conn)
 }
 
 // onFrame parses one captured link-layer frame, records the link header for injection, and
@@ -191,17 +192,15 @@ func (f *FakeTcpInjector) onFrame(frame []byte) {
 
 func (f *FakeTcpInjector) captureLinkHeader(frame []byte) {
 	f.linkHdrMu.RLock()
-	have := f.linkHdr != nil
+	same := bytes.Equal(f.linkHdr, frame[:f.linkLen])
 	f.linkHdrMu.RUnlock()
-	if have {
+	if same {
 		return
 	}
 	hdr := make([]byte, f.linkLen)
 	copy(hdr, frame[:f.linkLen])
 	f.linkHdrMu.Lock()
-	if f.linkHdr == nil {
-		f.linkHdr = hdr
-	}
+	f.linkHdr = hdr
 	f.linkHdrMu.Unlock()
 }
 

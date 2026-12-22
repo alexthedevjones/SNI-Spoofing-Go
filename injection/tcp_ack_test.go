@@ -2,7 +2,11 @@
 
 package injection
 
-import "testing"
+import (
+	"testing"
+
+	"sni-spoofing-go/packet"
+)
 
 func TestAckAcceptsPostFakeInboundWraparound(t *testing.T) {
 	const fakeLen = 8
@@ -16,5 +20,14 @@ func TestAckAcceptsPostFakeInboundWraparound(t *testing.T) {
 	}
 	if ackAcceptsPostFakeInbound(0x00000006, synSeq, fakeLen) {
 		t.Fatalf("expected ACK outside wrapped fake window to be rejected")
+	}
+}
+
+func TestPostFakeInboundPermissiveOK_RejectsFIN(t *testing.T) {
+	if !postFakeInboundPermissiveOK(packet.TCPFlags{ACK: true}) {
+		t.Fatal("expected plain ACK to be accepted")
+	}
+	if postFakeInboundPermissiveOK(packet.TCPFlags{ACK: true, FIN: true}) {
+		t.Fatal("expected FIN|ACK to be rejected")
 	}
 }

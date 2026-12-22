@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"sni-spoofing-go/injection"
 )
+
+const windowsConnectTimeout = 10 * time.Second
 
 // dialOutgoing opens the upstream TCP connection without net.Dialer.Control.
 // Using Control + syscall.Bind inside the standard dial path still produced
@@ -45,6 +48,7 @@ func dialOutgoing(
 		closeSock()
 		return nil, nil, 0, e
 	}
+	_ = syscall.SetsockoptInt(h, syscall.IPPROTO_TCP, syscall.TCP_NODELAY, 1)
 
 	bindAddr := &syscall.SockaddrInet4{Port: 0, Addr: [4]byte{0, 0, 0, 0}}
 	if e = syscall.Bind(h, bindAddr); e != nil {
@@ -76,12 +80,30 @@ func dialOutgoing(
 	}
 	copy(raddr.Addr[:], rIP)
 
-	if e = syscall.Connect(h, raddr); e != nil {
+	var done atomic.Bool
+	var timedOut atomic.Bool
+	timer := time.AfterFunc(windowsConnectTimeout, func() {
+		if done.CompareAndSwap(false, true) {
+			timedOut.Store(true)
+			_ = syscall.Closesocket(h)
+		}
+	})
+	e = syscall.Connect(h, raddr)
+	timer.Stop()
+	if !done.CompareAndSwap(false, true) && e == nil {
+		e = fmt.Errorf("connect %s:%d: timed out", connectIP, connectPort)
+	}
+	if e != nil {
 		conn.Mu.Lock()
 		conn.Monitor = false
 		conn.Mu.Unlock()
 		fakeInjector.UnregisterConn(conn)
-		closeSock()
+		if !timedOut.Load() {
+			closeSock()
+		}
+		if timedOut.Load() {
+			return nil, nil, 0, fmt.Errorf("connect %s:%d: timed out", connectIP, connectPort)
+		}
 		return nil, nil, 0, e
 	}
 

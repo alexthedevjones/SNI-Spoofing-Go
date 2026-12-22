@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -42,16 +43,22 @@ func usage() {
 	fmt.Fprintf(w, "  -listen <host:port>   listen address (host optional, e.g. :8080)\n")
 	fmt.Fprintf(w, "  -connect <host:port>  upstream; hostname (SNI from host) or IPv4 (needs -fake-sni)\n\n")
 	fmt.Fprintf(w, "Optional:\n")
-	fmt.Fprintf(w, "  -config <path>       INI config file (default: ./config.ini if it exists)\n")
-	fmt.Fprintf(w, "  -test              run e2e method test matrix for the selected -connect/-fake-sni pair, then exit\n")
-	fmt.Fprintf(w, "  -fake-sni <hostname>  SNI in the injected ClientHello (overrides -connect hostname)\n")
+	fmt.Fprintf(w, "  -config <path>        INI config file (default: ./config.ini if it exists)\n")
+	fmt.Fprintf(w, "  -test                 run e2e method test matrix for the selected -connect/-fake-sni pair, then exit\n")
+	fmt.Fprintf(w, "  -fake-sni <hostname>  SNI in the injected ClientHello (comma-separated list supported; overrides -connect hostname)\n")
 	fmt.Fprintf(w, "  -fake-repeat <n>      fake ClientHello injections before real traffic (default 1)\n")
-	fmt.Fprintf(w, "  -fake-delay          delay after fake injection (default 2ms)\n")
-	fmt.Fprintf(w, "  -ack-timeout         max wait for server ACK after fake injection (default 2s)\n")
-	fmt.Fprintf(w, "  -utls <name>         TLS fingerprint (default: firefox); use \"none\" for legacy template; list below\n")
-	fmt.Fprintf(w, "  -enable-fragment     fragment real ClientHello (prefix / SNI chunks / suffix); default false\n")
-	fmt.Fprintf(w, "  -fragment-delay      delay between TCP segments when ClientHello is split (default 500ms)\n")
-	fmt.Fprintf(w, "  -sni-chunk            SNI bytes per TCP write after prefix (default 3; 0 = whole name in one write)\n")
+	fmt.Fprintf(w, "  -fake-delay           delay after fake injection (default 2ms)\n")
+	fmt.Fprintf(w, "  -fake-ttl <n>         fixed IPv4 TTL for fake packets (0 = OS default)\n")
+	fmt.Fprintf(w, "  -fake-auto-ttl <n>    set fake packet TTL to inferred hop count minus n (0 = off)\n")
+	fmt.Fprintf(w, "  -fake-bad-checksum    corrupt TCP checksum on fake packets\n")
+	fmt.Fprintf(w, "  -fake-bad-ts          corrupt TCP timestamp option on fake packets\n")
+	fmt.Fprintf(w, "  -wrong-seq-offset <n> extra negative TCP sequence offset on fake packets (default 0)\n")
+	fmt.Fprintf(w, "  -ack-timeout          max wait for server ACK after fake injection (default 2s)\n")
+	fmt.Fprintf(w, "  -utls <name>          TLS fingerprint (default: firefox); use \"none\" for legacy template; list below\n")
+	fmt.Fprintf(w, "  -enable-fragment      fragment real ClientHello across TCP writes (default false)\n")
+	fmt.Fprintf(w, "  -split-tls-record     split real ClientHello into multiple TLS records at SNI (default false)\n")
+	fmt.Fprintf(w, "  -fragment-delay       delay between real ClientHello fragments (default 20ms)\n")
+	fmt.Fprintf(w, "  -sni-chunk            max SNI bytes per fragment write after prefix (default 3; 0 = whole name)\n")
 	fmt.Fprintf(w, "\n")
 	fmt.Fprintf(w, "Examples:\n")
 	fmt.Fprintf(w, "  %s -listen 127.0.0.1:8080 -connect example.com:443\n", exe)
@@ -71,28 +78,58 @@ func main() {
 
 	flag.Usage = usage
 	var optListen, optConnect, optFakeSNI, optUTLS string
-	var enableFragment bool
+	var enableFragment, splitTLSRecord bool
 	var injectorMode string
 	var fragmentDelay time.Duration
 	var sniChunk int
 	var fakeRepeat int
 	var ackTimeout time.Duration
 	var fakeDelay time.Duration
+	var fakeTTL, fakeAutoTTL int
+	var fakeBadChecksum, fakeBadTS bool
+	var wrongSeqOffset uint64
 	var testMode bool
 	applyOptionDefaults(fileOpts, &optListen, &optConnect, &optFakeSNI, &optUTLS, &injectorMode, &fakeRepeat, &fakeDelay, &ackTimeout, &enableFragment, &fragmentDelay, &sniChunk)
+	if injectorMode == "" {
+		injectorMode = string(proxy.DefaultInjectorMode())
+	}
+	if fileOpts.Has("split-tls-record") {
+		splitTLSRecord = fileOpts.SplitTLSRecord
+	}
+	if fileOpts.Has("fake-ttl") {
+		fakeTTL = fileOpts.FakeTTL
+	}
+	if fileOpts.Has("fake-auto-ttl") {
+		fakeAutoTTL = fileOpts.FakeAutoTTL
+	}
+	if fileOpts.Has("fake-bad-checksum") {
+		fakeBadChecksum = fileOpts.FakeBadChecksum
+	}
+	if fileOpts.Has("fake-bad-ts") {
+		fakeBadTS = fileOpts.FakeBadTS
+	}
+	if fileOpts.Has("wrong-seq-offset") {
+		wrongSeqOffset = uint64(fileOpts.WrongSeqOffset)
+	}
 
 	flag.StringVar(&configPath, "config", configPath, "INI config file (default: ./config.ini if available)")
 	flag.BoolVar(&testMode, "test", false, "run e2e method test matrix for the selected upstream/decoy SNI pair, then exit")
-	flag.StringVar(&injectorMode, "injector", string(proxy.DefaultInjectorMode()), "packet injector backend: active or passive")
+	flag.StringVar(&injectorMode, "injector", injectorMode, "packet injector backend: active or passive")
 	flag.StringVar(&optListen, "listen", optListen, "listen address host:port (required)")
 	flag.StringVar(&optConnect, "connect", optConnect, "upstream host:port (required)")
 	flag.StringVar(&optFakeSNI, "fake-sni", optFakeSNI, "injected ClientHello SNI (optional if -connect uses a hostname)")
 	flag.IntVar(&fakeRepeat, "fake-repeat", fakeRepeat, "number of wrong-seq fake ClientHello injections before real traffic")
 	flag.DurationVar(&fakeDelay, "fake-delay", fakeDelay, "delay after fake injection (0 = none)")
+	flag.IntVar(&fakeTTL, "fake-ttl", fakeTTL, "fixed IPv4 TTL for fake packets (0 = OS default)")
+	flag.IntVar(&fakeAutoTTL, "fake-auto-ttl", fakeAutoTTL, "auto IPv4 TTL delta subtracted from inferred hop count (0 = off)")
+	flag.BoolVar(&fakeBadChecksum, "fake-bad-checksum", fakeBadChecksum, "corrupt TCP checksum on fake packets")
+	flag.BoolVar(&fakeBadTS, "fake-bad-ts", fakeBadTS, "corrupt TCP timestamp option on fake packets")
+	flag.Uint64Var(&wrongSeqOffset, "wrong-seq-offset", wrongSeqOffset, "extra negative TCP sequence offset on fake packets")
 	flag.StringVar(&optUTLS, "utls", optUTLS, "TLS fingerprint preset (see usage above; e.g. chrome_120, firefox, none)")
 	flag.BoolVar(&enableFragment, "enable-fragment", enableFragment, "after fake SNI, read real ClientHello: send prefix, then SNI chunks, then suffix")
-	flag.DurationVar(&fragmentDelay, "fragment-delay", fragmentDelay, "delay between TCP segments when fake or real ClientHello is split (MSS / chunking)")
-	flag.IntVar(&sniChunk, "sni-chunk", sniChunk, "SNI hostname bytes per TCP write (0 = entire hostname in one write)")
+	flag.BoolVar(&splitTLSRecord, "split-tls-record", splitTLSRecord, "split real ClientHello into multiple TLS handshake records across SNI")
+	flag.DurationVar(&fragmentDelay, "fragment-delay", fragmentDelay, "delay between TCP writes when real ClientHello is split")
+	flag.IntVar(&sniChunk, "sni-chunk", sniChunk, "max SNI hostname bytes per TCP write (0 = entire hostname in one write)")
 	flag.DurationVar(&ackTimeout, "ack-timeout", ackTimeout, "timeout waiting for server ACK after fake injection")
 	flag.Parse()
 
@@ -127,6 +164,15 @@ func main() {
 	if fragmentDelay < 0 {
 		log.Fatal("-fragment-delay must be >= 0")
 	}
+	if fakeTTL < 0 || fakeTTL > 255 {
+		log.Fatal("-fake-ttl must be between 0 and 255")
+	}
+	if fakeAutoTTL < 0 || fakeAutoTTL > 64 {
+		log.Fatal("-fake-auto-ttl must be between 0 and 64")
+	}
+	if wrongSeqOffset > 0xffffffff {
+		log.Fatal("-wrong-seq-offset must fit in uint32")
+	}
 	injector, err := proxy.ParseInjectorMode(injectorMode)
 	if err != nil {
 		log.Fatal(err)
@@ -139,6 +185,15 @@ func main() {
 	}
 	if err != nil {
 		log.Fatal("Invalid configuration: ", err)
+	}
+
+	if fakeSNIArg == "" {
+		if h, _, splitErr := net.SplitHostPort(optConnect); splitErr == nil && !network.IsIPv4(strings.TrimSpace(h)) {
+			log.Printf("warn: -fake-sni omitted; using upstream hostname %q as fake SNI", cfg.FakeSNI)
+		}
+	}
+	if !testMode && (cfg.ListenHost == "" || cfg.ListenHost == "0.0.0.0") {
+		log.Printf("warn: listening on %s:%d exposes an unauthenticated proxy to the local network; use 127.0.0.1 for local-only access", cfg.ListenHost, cfg.ListenPort)
 	}
 
 	if strings.TrimSpace(optUTLS) != "" {
@@ -161,13 +216,19 @@ func main() {
 	}
 
 	opts := proxy.Options{
-		FakeRepeat:     fakeRepeat,
-		FakeDelay:      fakeDelay,
-		EnableFragment: enableFragment,
-		FragmentDelay:  fragmentDelay,
-		SNIChunk:       sniChunk,
-		AckTimeout:     ackTimeout,
-		Injector:       injector,
+		FakeRepeat:      fakeRepeat,
+		FakeDelay:       fakeDelay,
+		EnableFragment:  enableFragment,
+		SplitTLSRecord:  splitTLSRecord,
+		FragmentDelay:   fragmentDelay,
+		SNIChunk:        sniChunk,
+		AckTimeout:      ackTimeout,
+		Injector:        injector,
+		FakeTTL:         fakeTTL,
+		FakeAutoTTL:     fakeAutoTTL,
+		FakeBadChecksum: fakeBadChecksum,
+		FakeBadTS:       fakeBadTS,
+		WrongSeqOffset:  uint32(wrongSeqOffset),
 	}
 	if testMode {
 		if err := runMethodMatrixCLI(cfg, injector); err != nil {
@@ -308,7 +369,7 @@ func applyOptionDefaults(
 	*fakeRepeat = 1
 	*fakeDelay = 2 * time.Millisecond
 	*ackTimeout = 2 * time.Second
-	*fragmentDelay = 500 * time.Millisecond
+	*fragmentDelay = 20 * time.Millisecond
 	*sniChunk = packet.DefaultSNIChunkBytes
 
 	if fileOpts.Has("listen") {

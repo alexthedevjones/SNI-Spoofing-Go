@@ -2,6 +2,7 @@ package helper
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"sni-spoofing-go/guiapi"
@@ -19,9 +21,35 @@ import (
 	"sni-spoofing-go/proxy"
 )
 
+const (
+	authReadTimeout      = 5 * time.Second
+	maxUnauthConcurrency = 8
+)
+
+var helperLogOutMu sync.Mutex
+
+func validateLoopbackListenAddr(listenAddr string) error {
+	host, _, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid listen address %q: %w", listenAddr, err)
+	}
+	if host == "" {
+		return fmt.Errorf("listen address %q must specify a loopback IP", listenAddr)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("helper must listen on a loopback address, got %q", listenAddr)
+	}
+	return nil
+}
+
 // RunServer listens on addr and serves privileged proxy operations over JSON lines.
 // guiPID and guiEvent make the helper exit when the GUI process exits.
 func RunServer(listenAddr, token string, guiPID int, guiEvent string) error {
+	if err := validateLoopbackListenAddr(listenAddr); err != nil {
+		LogHelperError("%v", err)
+		return err
+	}
 	ok, err := privilege.IsElevated()
 	if err != nil {
 		return fmt.Errorf("privilege check: %w", err)
@@ -53,21 +81,45 @@ func RunServer(listenAddr, token string, guiPID int, guiEvent string) error {
 			os.Exit(0)
 		}()
 	}
+
+	sessionDone := make(chan struct{})
+	var sessionOnce sync.Once
+	finishSession := func() {
+		sessionOnce.Do(func() {
+			_ = ln.Close()
+			close(sessionDone)
+		})
+	}
+
+	unauthSem := make(chan struct{}, maxUnauthConcurrency)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			return err
+			select {
+			case <-sessionDone:
+				return nil
+			default:
+				return err
+			}
 		}
-		// Ignore failed auth / stray connections; exit only after the
-		// authenticated GUI session ends.
-		if srv.serveConn(conn) {
-			return nil
+		select {
+		case unauthSem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() { <-unauthSem }()
+				if srv.serveConn(c) {
+					finishSession()
+				}
+			}(conn)
+		default:
+			_ = conn.Close()
 		}
 	}
 }
 
 type server struct {
 	token string
+
+	authClaimed atomic.Bool
 
 	mu           sync.Mutex
 	running      bool
@@ -87,6 +139,7 @@ type server struct {
 func (s *server) serveConn(conn net.Conn) (authenticated bool) {
 	defer conn.Close()
 
+	_ = conn.SetReadDeadline(time.Now().Add(authReadTimeout))
 	dec := json.NewDecoder(conn)
 	enc := json.NewEncoder(conn)
 
@@ -94,12 +147,19 @@ func (s *server) serveConn(conn net.Conn) (authenticated bool) {
 	if err := dec.Decode(&first); err != nil {
 		return false
 	}
-	if first.Type != MsgAuth || first.Token != s.token {
+	tokenOK := len(s.token) > 0 && subtle.ConstantTimeCompare([]byte(first.Token), []byte(s.token)) == 1
+	if first.Type != MsgAuth || !tokenOK {
 		_ = enc.Encode(Envelope{Type: MsgAuthFail, Message: "invalid auth"})
 		return false
 	}
-	if err := enc.Encode(Envelope{Type: MsgAuthOK}); err != nil {
+	if !s.authClaimed.CompareAndSwap(false, true) {
+		_ = enc.Encode(Envelope{Type: MsgAuthFail, Message: "session already active"})
 		return false
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	if err := enc.Encode(Envelope{Type: MsgAuthOK}); err != nil {
+		return true
 	}
 
 	s.connMu.Lock()
@@ -260,9 +320,13 @@ func (s *server) start(cfg guiapi.ProxyConfig) error {
 
 	ready := make(chan proxy.Ready, 1)
 	go func() {
+		helperLogOutMu.Lock()
 		prev := log.Writer()
 		log.SetOutput(logSink)
-		defer log.SetOutput(prev)
+		defer func() {
+			log.SetOutput(prev)
+			helperLogOutMu.Unlock()
+		}()
 
 		err := proxy.Run(ctx, pc, opts, ready)
 

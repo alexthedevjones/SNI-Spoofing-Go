@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -171,11 +172,12 @@ func (f *FakeTcpInjector) runFakeInjection(rawCopy []byte, addr *godivert.Addres
 		segPerInject = 1
 	}
 
+	var identCounter uint16
 	for i := 0; i < repeat; i++ {
 		if !conn.IsMonitoring() {
 			return
 		}
-		if err := injectWrongSeqClientHello(f.nicMTU, rawCopy, conn, conn.IsMonitoring, func(pkt []byte) error {
+		if err := injectWrongSeqClientHello(f.nicMTU, rawCopy, conn, &identCounter, conn.IsMonitoring, func(pkt []byte) error {
 			return f.sendPacket(pkt, addr)
 		}); err != nil {
 			if err == errInjectionCanceled {
@@ -189,7 +191,7 @@ func (f *FakeTcpInjector) runFakeInjection(rawCopy []byte, addr *godivert.Addres
 		}
 		log.Printf("injector: fake ClientHello sent (%d/%d, %d bytes, %d segment(s))",
 			i+1, repeat, total, segPerInject)
-		if i+1 < repeat && conn.FakeDelay > 0 && !sleepWhileContinue(conn.FakeDelay, conn.IsMonitoring) {
+		if i+1 < repeat && conn.FakeDelay > 0 && !sleepWhileContinue(jitterDuration(conn.FakeDelay), conn.IsMonitoring) {
 			return
 		}
 	}
@@ -248,6 +250,7 @@ func (f *FakeTcpInjector) onInboundPacket(raw []byte, addr *godivert.Address, co
 			return
 		}
 		conn.SynAckSeq = int64(seqNum)
+		conn.SynAckTTL = packet.IPv4TTL(raw)
 		_ = f.sendPacket(raw, addr)
 		return
 	}
@@ -339,24 +342,23 @@ func (f *FakeTcpInjector) onOutboundPacket(raw []byte, addr *godivert.Address, c
 }
 
 func (f *FakeTcpInjector) inject(raw []byte, addr *godivert.Address) {
-	if len(raw) < 40 {
+	if len(raw) < 40 || packet.IPVersion(raw) != 4 {
 		_ = f.sendPacket(raw, addr)
 		return
 	}
 
-	if packet.IPVersion(raw) != 4 {
+	srcKey, okSrc := packet.IPv4SrcKey(raw)
+	dstKey, okDst := packet.IPv4DstKey(raw)
+	if !okSrc || !okDst {
 		_ = f.sendPacket(raw, addr)
 		return
 	}
-
-	srcIP := packet.IPv4SrcAddr(raw).String()
-	dstIP := packet.IPv4DstAddr(raw).String()
 	srcPort := packet.TCPSrcPort(raw)
 	dstPort := packet.TCPDstPort(raw)
 
 	// Classify by registered 4-tuple only. WinDivert ADDRESS uses bitfields; one-api's Outbound() bit
 	// may not match the driver ABI — infer direction from packet IPs/ports vs ConnID instead.
-	conn, outbound, ok := f.lookupConnQuad(srcIP, srcPort, dstIP, dstPort)
+	conn, outbound, ok := f.lookupConnQuad(srcKey, srcPort, dstKey, dstPort)
 	if !ok {
 		_ = f.sendPacket(raw, addr)
 		return
@@ -376,25 +378,25 @@ func (f *FakeTcpInjector) inject(raw []byte, addr *godivert.Address) {
 	}
 }
 
-func (f *FakeTcpInjector) lookupConnQuad(srcIP string, srcPort uint16, dstIP string, dstPort uint16) (conn *FakeInjectiveConnection, outbound bool, ok bool) {
-	idOut := connection.ConnID{SrcIP: srcIP, SrcPort: srcPort, DstIP: dstIP, DstPort: dstPort}
+func (f *FakeTcpInjector) lookupConnQuad(srcKey [4]byte, srcPort uint16, dstKey [4]byte, dstPort uint16) (conn *FakeInjectiveConnection, outbound bool, ok bool) {
+	idOut := connection.ConnID{SrcIP: srcKey, SrcPort: srcPort, DstIP: dstKey, DstPort: dstPort}
 	if v, ok := f.Connections.Load(idOut); ok {
 		return v.(*FakeInjectiveConnection), true, true
 	}
-	idIn := connection.ConnID{SrcIP: dstIP, SrcPort: dstPort, DstIP: srcIP, DstPort: srcPort}
+	idIn := connection.ConnID{SrcIP: dstKey, SrcPort: dstPort, DstIP: srcKey, DstPort: srcPort}
 	if v, ok := f.Connections.Load(idIn); ok {
 		return v.(*FakeInjectiveConnection), false, true
 	}
 	if v, ok := f.byLocalPort.Load(srcPort); ok {
 		c := v.(*FakeInjectiveConnection)
-		if ipv4Equal(dstIP, c.DstIP) && dstPort == c.DstPort {
-			f.bindObservedTuple(c, srcIP, srcPort)
+		if dstKey == c.DstIPKey && dstPort == c.DstPort {
+			f.bindObservedTuple(c, srcKey, srcPort)
 			return c, true, true
 		}
 	}
 	if v, ok := f.byLocalPort.Load(dstPort); ok {
 		c := v.(*FakeInjectiveConnection)
-		if ipv4Equal(srcIP, c.DstIP) && srcPort == c.DstPort {
+		if srcKey == c.DstIPKey && srcPort == c.DstPort {
 			return c, false, true
 		}
 	}
@@ -411,23 +413,24 @@ func (f *FakeTcpInjector) UnregisterConn(conn *FakeInjectiveConnection) {
 	f.byLocalPort.CompareAndDelete(conn.SrcPort, conn)
 }
 
-func (f *FakeTcpInjector) bindObservedTuple(conn *FakeInjectiveConnection, srcIP string, srcPort uint16) {
+func (f *FakeTcpInjector) bindObservedTuple(conn *FakeInjectiveConnection, srcKey [4]byte, srcPort uint16) {
 	if srcPort == 0 {
 		return
 	}
 	conn.Mu.Lock()
 	defer conn.Mu.Unlock()
-	if conn.SrcPort == srcPort && ipv4Equal(conn.SrcIP, srcIP) {
+	if conn.SrcPort == srcPort && conn.SrcIPKey == srcKey {
 		return
 	}
 	oldID := conn.ID
 	oldPort := conn.SrcPort
-	conn.SrcIP = srcIP
+	conn.SrcIP = net.IP(srcKey[:]).String()
+	conn.SrcIPKey = srcKey
 	conn.SrcPort = srcPort
 	conn.ID = connection.ConnID{
-		SrcIP:   srcIP,
+		SrcIP:   srcKey,
 		SrcPort: srcPort,
-		DstIP:   conn.DstIP,
+		DstIP:   conn.DstIPKey,
 		DstPort: conn.DstPort,
 	}
 	f.Connections.CompareAndDelete(oldID, conn)

@@ -25,6 +25,8 @@ func SelfExe() (string, error) {
 	return filepath.EvalSymlinks(exe)
 }
 
+// quoteWindowsArg quotes s according to Windows CommandLineToArgvW rules,
+// properly doubling backslashes immediately preceding a quote or the closing quote.
 func quoteWindowsArg(s string) string {
 	if s == "" {
 		return `""`
@@ -32,7 +34,32 @@ func quoteWindowsArg(s string) string {
 	if !strings.ContainsAny(s, " \t\n\v\"") {
 		return s
 	}
-	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+	var b strings.Builder
+	b.WriteByte('"')
+	slashes := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			slashes++
+		case '"':
+			for j := 0; j < slashes*2+1; j++ {
+				b.WriteByte('\\')
+			}
+			b.WriteByte('"')
+			slashes = 0
+		default:
+			for j := 0; j < slashes; j++ {
+				b.WriteByte('\\')
+			}
+			slashes = 0
+			b.WriteByte(s[i])
+		}
+	}
+	for j := 0; j < slashes*2; j++ {
+		b.WriteByte('\\')
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func joinWindowsArgs(args []string) string {

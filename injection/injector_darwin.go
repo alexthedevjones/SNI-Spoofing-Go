@@ -75,7 +75,7 @@ func NewFakeTcpInjector(interfaceIP string, connectIPv4s []string, connectPort u
 		cancel()
 		return nil, err
 	}
-	if err := setBPFFilter(fd, linkLen, connectIP); err != nil {
+	if err := setBPFFilter(fd, linkLen, connectIPv4s); err != nil {
 		log.Printf("bpf: filter not installed (%v); filtering in userspace", err)
 	}
 
@@ -162,16 +162,15 @@ func (f *FakeTcpInjector) onFrame(frame []byte) {
 		return
 	}
 
-	src := packet.IPv4SrcAddr(ipPkt)
-	if src == nil {
+	srcKey, okSrc := packet.IPv4SrcKey(ipPkt)
+	dstKey, okDst := packet.IPv4DstKey(ipPkt)
+	if !okSrc || !okDst {
 		return
 	}
-	srcIP := src.String()
-	dstIP := packet.IPv4DstAddr(ipPkt).String()
 	srcPort := packet.TCPSrcPort(ipPkt)
 	dstPort := packet.TCPDstPort(ipPkt)
 
-	conn, outbound, ok := f.lookupConnQuad(srcIP, srcPort, dstIP, dstPort)
+	conn, outbound, ok := f.lookupConnQuad(srcKey, srcPort, dstKey, dstPort)
 	if !ok {
 		return
 	}
@@ -204,24 +203,24 @@ func (f *FakeTcpInjector) captureLinkHeader(frame []byte) {
 	f.linkHdrMu.Unlock()
 }
 
-func (f *FakeTcpInjector) lookupConnQuad(srcIP string, srcPort uint16, dstIP string, dstPort uint16) (conn *FakeInjectiveConnection, outbound bool, ok bool) {
-	idOut := connection.ConnID{SrcIP: srcIP, SrcPort: srcPort, DstIP: dstIP, DstPort: dstPort}
+func (f *FakeTcpInjector) lookupConnQuad(srcKey [4]byte, srcPort uint16, dstKey [4]byte, dstPort uint16) (conn *FakeInjectiveConnection, outbound bool, ok bool) {
+	idOut := connection.ConnID{SrcIP: srcKey, SrcPort: srcPort, DstIP: dstKey, DstPort: dstPort}
 	if v, ok := f.Connections.Load(idOut); ok {
 		return v.(*FakeInjectiveConnection), true, true
 	}
-	idIn := connection.ConnID{SrcIP: dstIP, SrcPort: dstPort, DstIP: srcIP, DstPort: srcPort}
+	idIn := connection.ConnID{SrcIP: dstKey, SrcPort: dstPort, DstIP: srcKey, DstPort: srcPort}
 	if v, ok := f.Connections.Load(idIn); ok {
 		return v.(*FakeInjectiveConnection), false, true
 	}
 	if v, ok := f.byLocalPort.Load(srcPort); ok {
 		c := v.(*FakeInjectiveConnection)
-		if ipv4Equal(dstIP, c.DstIP) && dstPort == c.DstPort {
+		if dstKey == c.DstIPKey && dstPort == c.DstPort {
 			return c, true, true
 		}
 	}
 	if v, ok := f.byLocalPort.Load(dstPort); ok {
 		c := v.(*FakeInjectiveConnection)
-		if ipv4Equal(srcIP, c.DstIP) && srcPort == c.DstPort {
+		if srcKey == c.DstIPKey && srcPort == c.DstPort {
 			return c, false, true
 		}
 	}
@@ -267,6 +266,7 @@ func (f *FakeTcpInjector) onInboundPacket(raw []byte, conn *FakeInjectiveConnect
 			return
 		}
 		conn.SynAckSeq = int64(seqNum)
+		conn.SynAckTTL = packet.IPv4TTL(raw)
 		return
 	}
 
@@ -371,11 +371,12 @@ func (f *FakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInjectiveCo
 	if segPerInject < 1 {
 		segPerInject = 1
 	}
+	var identCounter uint16
 	for i := 0; i < repeat; i++ {
 		if !conn.IsMonitoring() {
 			return
 		}
-		if err := injectWrongSeqClientHello(f.nicMTU, rawCopy, conn, conn.IsMonitoring, f.sendRawPacket); err != nil {
+		if err := injectWrongSeqClientHello(f.nicMTU, rawCopy, conn, &identCounter, conn.IsMonitoring, f.sendRawPacket); err != nil {
 			if err == errInjectionCanceled {
 				return
 			}
@@ -387,7 +388,7 @@ func (f *FakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInjectiveCo
 		}
 		log.Printf("injector: fake ClientHello sent (%d/%d, %d bytes, %d segment(s))",
 			i+1, repeat, total, segPerInject)
-		if i+1 < repeat && conn.FakeDelay > 0 && !sleepWhileContinue(conn.FakeDelay, conn.IsMonitoring) {
+		if i+1 < repeat && conn.FakeDelay > 0 && !sleepWhileContinue(jitterDuration(conn.FakeDelay), conn.IsMonitoring) {
 			return
 		}
 	}

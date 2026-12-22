@@ -19,11 +19,11 @@ func helperLogger() *log.Logger {
 			helperLog = log.New(os.Stderr, "helper: ", log.LstdFlags)
 			return
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			helperLog = log.New(os.Stderr, "helper: ", log.LstdFlags)
 			return
 		}
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		f, err := openLogFileSecure(path)
 		if err != nil {
 			helperLog = log.New(os.Stderr, "helper: ", log.LstdFlags)
 			return
@@ -62,7 +62,7 @@ func redactArgv(args []string) []string {
 	out := make([]string, len(args))
 	copy(out, args)
 	for i := 0; i < len(out)-1; i++ {
-		if out[i] == "-token" {
+		if out[i] == "-token" || out[i] == "-token-file" {
 			out[i+1] = "[redacted]"
 		}
 	}

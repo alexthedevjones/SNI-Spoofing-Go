@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	nfqueue "github.com/florianl/go-nfqueue/v2"
 	"golang.org/x/sys/unix"
@@ -30,6 +29,7 @@ const (
 
 	desiredNetlinkRcvBuf    = 8 * 1024 * 1024
 	maxReasonableNFQueueLen = 65536
+	nfqueueConnbytesRange   = "0:64"
 )
 
 func randomNFQueueID() (uint16, error) {
@@ -59,19 +59,21 @@ type FakeTcpInjector struct {
 	Connections sync.Map
 	// byLocalPort indexes flows by ephemeral local port when the IPv4 SrcIP on the wire
 	// does not match ConnID.SrcIP (e.g. route-chosen address vs -interface IP).
-	byLocalPort     sync.Map // uint16 -> *FakeInjectiveConnection
-	connectIP       string
-	connectPort     uint16
-	nicMTU          int
-	nfqueueNum      uint16
-	fwMark          int
-	fwRulePref      int
-	fwRuleTable     string
-	ctx             context.Context
-	cancel          context.CancelFunc
-	injectorReady   chan struct{}
-	injectorOpenErr error
-	closeOnce       sync.Once
+	byLocalPort      sync.Map // uint16 -> *FakeInjectiveConnection
+	connectIP        string
+	connectIPs       []string
+	connectPort      uint16
+	nicMTU           int
+	nfqueueNum       uint16
+	fwMark           int
+	fwRulePref       int
+	fwRuleTable      string
+	iptablesDelRules [][]string
+	ctx              context.Context
+	cancel           context.CancelFunc
+	injectorReady    chan struct{}
+	injectorOpenErr  error
+	closeOnce        sync.Once
 }
 
 func NewFakeTcpInjector(interfaceIP string, connectIPv4s []string, connectPort uint16, mode InjectorMode) (TCPInjector, error) {
@@ -81,11 +83,29 @@ func NewFakeTcpInjector(interfaceIP string, connectIPv4s []string, connectPort u
 	return newNFQueueFakeTcpInjector(interfaceIP, connectIPv4s, connectPort)
 }
 
+func uniqueIPv4Strings(ips []string) []string {
+	seen := make(map[string]struct{}, len(ips))
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		ip = strings.TrimSpace(ip)
+		if ip == "" {
+			continue
+		}
+		if _, ok := seen[ip]; ok {
+			continue
+		}
+		seen[ip] = struct{}{}
+		out = append(out, ip)
+	}
+	return out
+}
+
 func newNFQueueFakeTcpInjector(interfaceIP string, connectIPv4s []string, connectPort uint16) (*FakeTcpInjector, error) {
-	if len(connectIPv4s) == 0 {
+	ips := uniqueIPv4Strings(connectIPv4s)
+	if len(ips) == 0 {
 		return nil, fmt.Errorf("no upstream IPv4 addresses")
 	}
-	connectIP := connectIPv4s[0]
+	connectIP := ips[0]
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -103,6 +123,7 @@ func newNFQueueFakeTcpInjector(interfaceIP string, connectIPv4s []string, connec
 	mtu := nicMTUForLocalIPv4(interfaceIP)
 	f := &FakeTcpInjector{
 		connectIP:     connectIP,
+		connectIPs:    ips,
 		connectPort:   connectPort,
 		nicMTU:        mtu,
 		nfqueueNum:    qid,
@@ -273,11 +294,34 @@ func routeTableForDestination(dst string) (string, error) {
 	return routeTableFromRouteGet(string(out)), nil
 }
 
+func isValidRouteTableName(s string) bool {
+	if s == "" || s[0] == '-' || len(s) > 64 {
+		return false
+	}
+	switch s {
+	case "main", "local", "default":
+		return true
+	}
+	if _, err := strconv.ParseUint(s, 10, 32); err == nil {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func routeTableFromRouteGet(out string) string {
-	fields := strings.Fields(string(out))
+	fields := strings.Fields(out)
 	for i := 0; i+1 < len(fields); i++ {
 		if fields[i] == "table" {
-			return fields[i+1]
+			if isValidRouteTableName(fields[i+1]) {
+				return fields[i+1]
+			}
+			return "main"
 		}
 	}
 	return "main"
@@ -296,45 +340,75 @@ func (f *FakeTcpInjector) cleanupMarkedRoute() {
 	f.fwRuleTable = ""
 }
 
+func (f *FakeTcpInjector) installIptablesRule(args []string) error {
+	ins := make([]string, 0, len(args)+3)
+	ins = append(ins, "-w", "5", "-I")
+	ins = append(ins, args...)
+	if err := runCmd("iptables", ins...); err != nil {
+		return err
+	}
+	del := make([]string, 0, len(args)+3)
+	del = append(del, "-w", "5", "-D")
+	del = append(del, args...)
+	f.iptablesDelRules = append(f.iptablesDelRules, del)
+	return nil
+}
+
 func (f *FakeTcpInjector) setupIptables() error {
 	port := fmt.Sprintf("%d", f.connectPort)
 	mark := fmt.Sprintf("0x%x", f.fwMark)
 	queueNum := fmt.Sprintf("%d", f.nfqueueNum)
 
-	if err := runCmd("iptables", "-w", "5", "-I", "OUTPUT", "-p", "tcp",
-		"-d", f.connectIP, "--dport", port,
-		"-m", "mark", "!", "--mark", mark,
-		"-j", "NFQUEUE", "--queue-num", queueNum, "--queue-bypass"); err != nil {
-		return fmt.Errorf("iptables OUTPUT rule: %w", err)
+	useConnbytes := true
+	for _, ip := range f.connectIPs {
+		outArgs := func(withConnbytes bool) []string {
+			a := []string{"OUTPUT", "-p", "tcp", "-d", ip, "--dport", port, "-m", "mark", "!", "--mark", mark}
+			if withConnbytes {
+				a = append(a, "-m", "connbytes", "--connbytes", nfqueueConnbytesRange, "--connbytes-dir", "both", "--connbytes-mode", "packets")
+			}
+			return append(a, "-j", "NFQUEUE", "--queue-num", queueNum, "--queue-bypass")
+		}
+		inArgs := func(withConnbytes bool) []string {
+			a := []string{"INPUT", "-p", "tcp", "-s", ip, "--sport", port}
+			if withConnbytes {
+				a = append(a, "-m", "connbytes", "--connbytes", nfqueueConnbytesRange, "--connbytes-dir", "both", "--connbytes-mode", "packets")
+			}
+			return append(a, "-j", "NFQUEUE", "--queue-num", queueNum, "--queue-bypass")
+		}
+
+		if err := f.installIptablesRule(outArgs(useConnbytes)); err != nil {
+			if useConnbytes {
+				useConnbytes = false
+				log.Printf("iptables: connbytes unavailable, falling back to full-flow queue")
+				if err2 := f.installIptablesRule(outArgs(false)); err2 != nil {
+					f.cleanupIptables()
+					return fmt.Errorf("iptables OUTPUT rule (%s): %w", ip, err2)
+				}
+			} else {
+				f.cleanupIptables()
+				return fmt.Errorf("iptables OUTPUT rule (%s): %w", ip, err)
+			}
+		}
+
+		if err := f.installIptablesRule(inArgs(useConnbytes)); err != nil {
+			f.cleanupIptables()
+			return fmt.Errorf("iptables INPUT rule (%s): %w", ip, err)
+		}
 	}
 
-	if err := runCmd("iptables", "-w", "5", "-I", "INPUT", "-p", "tcp",
-		"-s", f.connectIP, "--sport", port,
-		"-j", "NFQUEUE", "--queue-num", queueNum, "--queue-bypass"); err != nil {
-		runCmd("iptables", "-w", "5", "-D", "OUTPUT", "-p", "tcp",
-			"-d", f.connectIP, "--dport", port,
-			"-m", "mark", "!", "--mark", mark,
-			"-j", "NFQUEUE", "--queue-num", queueNum, "--queue-bypass")
-		return fmt.Errorf("iptables INPUT rule: %w", err)
+	if useConnbytes {
+		log.Printf("iptables: ready queue=%s mark=%s targets=%d connbytes=%s", queueNum, mark, len(f.connectIPs), nfqueueConnbytesRange)
+	} else {
+		log.Printf("iptables: ready queue=%s mark=%s targets=%d", queueNum, mark, len(f.connectIPs))
 	}
-
-	log.Printf("iptables: ready queue=%s mark=%s", queueNum, mark)
 	return nil
 }
 
 func (f *FakeTcpInjector) cleanupIptables() {
-	port := fmt.Sprintf("%d", f.connectPort)
-	mark := fmt.Sprintf("0x%x", f.fwMark)
-	queueNum := fmt.Sprintf("%d", f.nfqueueNum)
-
-	runCmd("iptables", "-w", "5", "-D", "OUTPUT", "-p", "tcp",
-		"-d", f.connectIP, "--dport", port,
-		"-m", "mark", "!", "--mark", mark,
-		"-j", "NFQUEUE", "--queue-num", queueNum, "--queue-bypass")
-
-	runCmd("iptables", "-w", "5", "-D", "INPUT", "-p", "tcp",
-		"-s", f.connectIP, "--sport", port,
-		"-j", "NFQUEUE", "--queue-num", queueNum, "--queue-bypass")
+	for i := len(f.iptablesDelRules) - 1; i >= 0; i-- {
+		_ = runCmd("iptables", f.iptablesDelRules[i]...)
+	}
+	f.iptablesDelRules = nil
 }
 
 func runCmd(name string, args ...string) error {
@@ -391,17 +465,18 @@ func (f *FakeTcpInjector) Close() {
 }
 
 func (f *FakeTcpInjector) sendRawPacket(rawIP []byte) error {
-	dstIP := packet.IPv4DstAddr(rawIP)
-	if dstIP == nil {
+	dstKey, ok := packet.IPv4DstKey(rawIP)
+	if !ok {
 		return fmt.Errorf("raw packet has no IPv4 destination")
 	}
-	ip4 := dstIP.To4()
-	if ip4 == nil {
-		return fmt.Errorf("raw packet destination is not IPv4")
-	}
-	sa := &syscall.SockaddrInet4{Port: 0}
-	copy(sa.Addr[:], ip4)
+	sa := &syscall.SockaddrInet4{Port: 0, Addr: dstKey}
 	return syscall.Sendto(f.rawFd, rawIP, 0, sa)
+}
+
+func (f *FakeTcpInjector) acceptPacket(id uint32) {
+	if err := f.nf.SetVerdict(id, nfqueue.NfAccept); err != nil && f.ctx.Err() == nil {
+		log.Printf("nfqueue SetVerdict: %v", err)
+	}
 }
 
 func (f *FakeTcpInjector) processPacket(a nfqueue.Attribute) {
@@ -411,74 +486,69 @@ func (f *FakeTcpInjector) processPacket(a nfqueue.Attribute) {
 	}
 	id := *a.PacketID
 	if a.Payload == nil {
-		if err := f.nf.SetVerdict(id, nfqueue.NfAccept); err != nil {
-			log.Printf("nfqueue SetVerdict: %v", err)
-		}
+		f.acceptPacket(id)
 		return
 	}
 	payload := *a.Payload // raw IP packet
 
-	if len(payload) < 40 {
-		f.nf.SetVerdict(id, nfqueue.NfAccept)
+	if len(payload) < 40 || packet.IPVersion(payload) != 4 {
+		f.acceptPacket(id)
 		return
 	}
 
-	if packet.IPVersion(payload) != 4 {
-		if err := f.nf.SetVerdict(id, nfqueue.NfAccept); err != nil {
-			log.Printf("nfqueue SetVerdict: %v", err)
-		}
+	srcKey, okSrc := packet.IPv4SrcKey(payload)
+	dstKey, okDst := packet.IPv4DstKey(payload)
+	if !okSrc || !okDst {
+		f.acceptPacket(id)
 		return
 	}
-
-	srcIP := packet.IPv4SrcAddr(payload).String()
-	dstIP := packet.IPv4DstAddr(payload).String()
 	srcPort := packet.TCPSrcPort(payload)
 	dstPort := packet.TCPDstPort(payload)
 
-	conn, outbound, ok := f.lookupConnQuad(srcIP, srcPort, dstIP, dstPort)
+	conn, outbound, ok := f.lookupConnQuad(srcKey, srcPort, dstKey, dstPort)
 	if !ok {
-		f.nf.SetVerdict(id, nfqueue.NfAccept)
+		f.acceptPacket(id)
 		return
 	}
 	c := conn
 	c.Mu.Lock()
-	defer c.Mu.Unlock()
 	if !c.Monitor {
-		f.nf.SetVerdict(id, nfqueue.NfAccept)
+		c.Mu.Unlock()
+		f.acceptPacket(id)
 		return
 	}
 	if outbound {
-		f.onOutboundPacket(id, payload, c)
+		f.onOutboundPacketLocked(id, payload, c)
 	} else {
-		f.onInboundPacket(id, payload, c)
+		f.onInboundPacketLocked(id, payload, c)
 	}
 }
 
-func (f *FakeTcpInjector) lookupConnQuad(srcIP string, srcPort uint16, dstIP string, dstPort uint16) (conn *FakeInjectiveConnection, outbound bool, ok bool) {
-	idOut := connection.ConnID{SrcIP: srcIP, SrcPort: srcPort, DstIP: dstIP, DstPort: dstPort}
+func (f *FakeTcpInjector) lookupConnQuad(srcKey [4]byte, srcPort uint16, dstKey [4]byte, dstPort uint16) (conn *FakeInjectiveConnection, outbound bool, ok bool) {
+	idOut := connection.ConnID{SrcIP: srcKey, SrcPort: srcPort, DstIP: dstKey, DstPort: dstPort}
 	if v, ok := f.Connections.Load(idOut); ok {
 		return v.(*FakeInjectiveConnection), true, true
 	}
-	idIn := connection.ConnID{SrcIP: dstIP, SrcPort: dstPort, DstIP: srcIP, DstPort: srcPort}
+	idIn := connection.ConnID{SrcIP: dstKey, SrcPort: dstPort, DstIP: srcKey, DstPort: srcPort}
 	if v, ok := f.Connections.Load(idIn); ok {
 		return v.(*FakeInjectiveConnection), false, true
 	}
 	if v, ok := f.byLocalPort.Load(srcPort); ok {
 		c := v.(*FakeInjectiveConnection)
-		if ipv4Equal(dstIP, c.DstIP) && dstPort == c.DstPort {
+		if dstKey == c.DstIPKey && dstPort == c.DstPort {
 			return c, true, true
 		}
 	}
 	if v, ok := f.byLocalPort.Load(dstPort); ok {
 		c := v.(*FakeInjectiveConnection)
-		if ipv4Equal(srcIP, c.DstIP) && srcPort == c.DstPort {
+		if srcKey == c.DstIPKey && srcPort == c.DstPort {
 			return c, false, true
 		}
 	}
 	return nil, false, false
 }
 
-func (f *FakeTcpInjector) onUnexpectedPacket(id uint32, raw []byte, conn *FakeInjectiveConnection, info string) {
+func (f *FakeTcpInjector) onUnexpectedPacketLocked(id uint32, raw []byte, conn *FakeInjectiveConnection, info string) {
 	log.Printf("injector: %s %s", info, packet.PacketSummary(raw))
 	if conn.Sock != nil {
 		conn.Sock.Close()
@@ -491,12 +561,13 @@ func (f *FakeTcpInjector) onUnexpectedPacket(id uint32, raw []byte, conn *FakeIn
 	case conn.T2aChan <- "unexpected_close":
 	default:
 	}
-	f.nf.SetVerdict(id, nfqueue.NfAccept)
+	conn.Mu.Unlock()
+	f.acceptPacket(id)
 }
 
-func (f *FakeTcpInjector) onInboundPacket(id uint32, raw []byte, conn *FakeInjectiveConnection) {
+func (f *FakeTcpInjector) onInboundPacketLocked(id uint32, raw []byte, conn *FakeInjectiveConnection) {
 	if conn.SynSeq == -1 {
-		f.onUnexpectedPacket(id, raw, conn, "unexpected inbound packet, no syn sent!")
+		f.onUnexpectedPacketLocked(id, raw, conn, "unexpected inbound packet, no syn sent!")
 		return
 	}
 
@@ -507,24 +578,27 @@ func (f *FakeTcpInjector) onInboundPacket(id uint32, raw []byte, conn *FakeInjec
 
 	if flags.ACK && flags.SYN && !flags.RST && !flags.FIN && payloadLen == 0 {
 		if conn.SynAckSeq != -1 && conn.SynAckSeq != int64(seqNum) {
-			f.onUnexpectedPacket(id, raw, conn,
+			f.onUnexpectedPacketLocked(id, raw, conn,
 				fmt.Sprintf("unexpected inbound syn-ack, seq change! %d %d", seqNum, conn.SynAckSeq))
 			return
 		}
 		expectedAck := uint32((uint32(conn.SynSeq) + 1) & 0xffffffff)
 		if ackNum != expectedAck {
-			f.onUnexpectedPacket(id, raw, conn,
+			f.onUnexpectedPacketLocked(id, raw, conn,
 				fmt.Sprintf("unexpected inbound syn-ack, ack not matched! %d %d", ackNum, conn.SynSeq))
 			return
 		}
 		conn.SynAckSeq = int64(seqNum)
-		f.nf.SetVerdict(id, nfqueue.NfAccept)
+		conn.SynAckTTL = packet.IPv4TTL(raw)
+		conn.Mu.Unlock()
+		f.acceptPacket(id)
 		return
 	}
 
 	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeInjectInProgress.Load() && !conn.FakeSent.Load() {
 		conn.PostFakeAckObserved.Store(true)
-		f.nf.SetVerdict(id, nfqueue.NfAccept)
+		conn.Mu.Unlock()
+		f.acceptPacket(id)
 		return
 	}
 
@@ -532,29 +606,27 @@ func (f *FakeTcpInjector) onInboundPacket(id uint32, raw []byte, conn *FakeInjec
 	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
 		strict := postFakeInboundStrictOK(seqNum, ackNum, conn)
 		if !strict && !postFakeInboundPermissiveOK(flags) {
-			f.onUnexpectedPacket(id, raw, conn,
+			f.onUnexpectedPacketLocked(id, raw, conn,
 				fmt.Sprintf("unexpected inbound after fake seq=%d ack=%d synAck=%d syn=%d strict=%v", seqNum, ackNum, conn.SynAckSeq, conn.SynSeq, strict))
 			return
 		}
 		conn.Monitor = false
-		f.nf.SetVerdict(id, nfqueue.NfAccept)
 		select {
 		case conn.T2aChan <- "fake_data_ack_recv":
 		default:
 		}
+		conn.Mu.Unlock()
+		f.acceptPacket(id)
 		return
 	}
 
-	f.onUnexpectedPacket(id, raw, conn, "unexpected inbound packet")
+	f.onUnexpectedPacketLocked(id, raw, conn, "unexpected inbound packet")
 }
 
-func (f *FakeTcpInjector) onOutboundPacket(id uint32, raw []byte, conn *FakeInjectiveConnection) {
-	if conn.FakeSent.Load() {
-		f.nf.SetVerdict(id, nfqueue.NfAccept)
-		return
-	}
-	if conn.FakeInjectInProgress.Load() {
-		f.nf.SetVerdict(id, nfqueue.NfAccept)
+func (f *FakeTcpInjector) onOutboundPacketLocked(id uint32, raw []byte, conn *FakeInjectiveConnection) {
+	if conn.FakeSent.Load() || conn.FakeInjectInProgress.Load() {
+		conn.Mu.Unlock()
+		f.acceptPacket(id)
 		return
 	}
 
@@ -565,51 +637,51 @@ func (f *FakeTcpInjector) onOutboundPacket(id uint32, raw []byte, conn *FakeInje
 
 	if flags.SYN && !flags.ACK && !flags.RST && !flags.FIN && payloadLen == 0 {
 		if ackNum != 0 {
-			f.onUnexpectedPacket(id, raw, conn, "unexpected outbound syn, ack_num is not zero!")
+			f.onUnexpectedPacketLocked(id, raw, conn, "unexpected outbound syn, ack_num is not zero!")
 			return
 		}
 		if conn.SynSeq != -1 && conn.SynSeq != int64(seqNum) {
-			f.onUnexpectedPacket(id, raw, conn,
+			f.onUnexpectedPacketLocked(id, raw, conn,
 				fmt.Sprintf("unexpected outbound syn, seq not matched! %d %d", seqNum, conn.SynSeq))
 			return
 		}
 		conn.SynSeq = int64(seqNum)
-		f.nf.SetVerdict(id, nfqueue.NfAccept)
+		conn.Mu.Unlock()
+		f.acceptPacket(id)
 		return
 	}
 
 	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && payloadLen == 0 {
 		expectedSeq := uint32((uint32(conn.SynSeq) + 1) & 0xffffffff)
 		if conn.SynSeq == -1 || expectedSeq != seqNum {
-			f.onUnexpectedPacket(id, raw, conn,
+			f.onUnexpectedPacketLocked(id, raw, conn,
 				fmt.Sprintf("unexpected outbound ack, seq not matched! %d %d", seqNum, conn.SynSeq))
 			return
 		}
 		expectedAck := uint32((uint32(conn.SynAckSeq) + 1) & 0xffffffff)
 		if conn.SynAckSeq == -1 || ackNum != expectedAck {
-			f.onUnexpectedPacket(id, raw, conn,
+			f.onUnexpectedPacketLocked(id, raw, conn,
 				fmt.Sprintf("unexpected outbound ack, ack not matched! %d %d", ackNum, conn.SynAckSeq))
 			return
 		}
-		// Accept the ACK first, then inject off the nfqueue callback (same idea as Windows async injection).
-		f.nf.SetVerdict(id, nfqueue.NfAccept)
-
 		rawCopy := make([]byte, len(raw))
 		copy(rawCopy, raw)
 		conn.FakeInjectInProgress.Store(true)
-		go f.runFakeInjectionLocked(rawCopy, conn)
+		conn.Mu.Unlock()
+
+		// Accept the 3rd ACK first, then inject off the nfqueue callback.
+		f.acceptPacket(id)
+		go f.runFakeInjection(rawCopy, conn)
 		return
 	}
 
-	f.onUnexpectedPacket(id, raw, conn, "unexpected outbound packet")
+	f.onUnexpectedPacketLocked(id, raw, conn, "unexpected outbound packet")
 }
 
-// runFakeInjectionLocked injects the fake ClientHello via raw socket on a dedicated goroutine.
+// runFakeInjection injects the fake ClientHello via raw socket on a dedicated goroutine.
 // It does not hold conn.Mu during inject/sleep so nfqueue can still process inbound ACKs (FakeInjectInProgress path).
-func (f *FakeTcpInjector) runFakeInjectionLocked(rawCopy []byte, conn *FakeInjectiveConnection) {
+func (f *FakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInjectiveConnection) {
 	defer conn.FakeInjectInProgress.Store(false)
-
-	time.Sleep(1 * time.Millisecond)
 
 	conn.Mu.Lock()
 	if !conn.Monitor {
@@ -634,11 +706,12 @@ func (f *FakeTcpInjector) runFakeInjectionLocked(rawCopy []byte, conn *FakeInjec
 	if segPerInject < 1 {
 		segPerInject = 1
 	}
+	var identCounter uint16
 	for i := 0; i < repeat; i++ {
 		if !conn.IsMonitoring() {
 			return
 		}
-		if err := injectWrongSeqClientHello(f.nicMTU, rawCopy, conn, conn.IsMonitoring, f.sendRawPacket); err != nil {
+		if err := injectWrongSeqClientHello(f.nicMTU, rawCopy, conn, &identCounter, conn.IsMonitoring, f.sendRawPacket); err != nil {
 			if err == errInjectionCanceled {
 				return
 			}
@@ -650,7 +723,7 @@ func (f *FakeTcpInjector) runFakeInjectionLocked(rawCopy []byte, conn *FakeInjec
 		}
 		log.Printf("injector: fake ClientHello sent (%d/%d, %d bytes, %d segment(s))",
 			i+1, repeat, total, segPerInject)
-		if i+1 < repeat && conn.FakeDelay > 0 && !sleepWhileContinue(conn.FakeDelay, conn.IsMonitoring) {
+		if i+1 < repeat && conn.FakeDelay > 0 && !sleepWhileContinue(jitterDuration(conn.FakeDelay), conn.IsMonitoring) {
 			return
 		}
 	}

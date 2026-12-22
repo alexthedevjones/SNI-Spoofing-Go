@@ -17,10 +17,9 @@ import (
 func dialOutgoing(
 	interfaceIPv4, connectIP string, connectPort int,
 	fakeData []byte, bypassMethod string,
-	fakeRepeat int,
-	fakeDelay, fragmentDelay time.Duration,
 	incomingSock net.Conn,
 	fakeInjector injection.TCPInjector,
+	opts Options,
 ) (outgoingSock net.Conn, conn *injection.FakeInjectiveConnection, srcPort uint16, err error) {
 	targetAddr := net.JoinHostPort(connectIP, fmt.Sprintf("%d", connectPort))
 
@@ -32,8 +31,9 @@ func dialOutgoing(
 		Control: func(netw, addr string, c syscall.RawConn) error {
 			var bindErr error
 			c.Control(func(fd uintptr) {
-				syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
-				syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_KEEPALIVE, 1)
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_KEEPALIVE, 1)
+				_ = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_NODELAY, 1)
 
 				sa := &syscall.SockaddrInet4{Port: 0}
 				ip4 := net.ParseIP(interfaceIPv4).To4()
@@ -63,10 +63,7 @@ func dialOutgoing(
 				return bindErr
 			}
 
-			conn = injection.NewFakeInjectiveConnection(
-				nil, interfaceIPv4, connectIP, srcPort, uint16(connectPort),
-				fakeData, bypassMethod, incomingSock, fakeRepeat, fakeDelay, fragmentDelay,
-			)
+			conn = newFakeConn(interfaceIPv4, connectIP, connectPort, srcPort, fakeData, bypassMethod, incomingSock, opts)
 			fakeInjector.RegisterConn(conn)
 			registered = true
 			return nil

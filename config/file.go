@@ -10,18 +10,24 @@ import (
 )
 
 type FileOptions struct {
-	Listen         string
-	Connect        string
-	FakeSNI        string
-	FakeRepeat     int
-	FakeDelay      time.Duration
-	AckTimeout     time.Duration
-	Injector       string
-	UTLS           string
-	EnableFragment bool
-	FragmentDelay  time.Duration
-	SNIChunk       int
-	seen           map[string]bool
+	Listen          string
+	Connect         string
+	FakeSNI         string
+	FakeRepeat      int
+	FakeDelay       time.Duration
+	AckTimeout      time.Duration
+	Injector        string
+	UTLS            string
+	EnableFragment  bool
+	SplitTLSRecord  bool
+	FragmentDelay   time.Duration
+	SNIChunk        int
+	FakeTTL         int
+	FakeAutoTTL     int
+	FakeBadChecksum bool
+	FakeBadTS       bool
+	WrongSeqOffset  uint32
+	seen            map[string]bool
 }
 
 func (o FileOptions) Has(key string) bool {
@@ -119,6 +125,12 @@ func setFileOption(opts *FileOptions, key, val string) error {
 			return fmt.Errorf("enable-fragment: %w", err)
 		}
 		opts.EnableFragment = b
+	case "split-tls-record":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return fmt.Errorf("split-tls-record: %w", err)
+		}
+		opts.SplitTLSRecord = b
 	case "fragment-delay":
 		d, err := time.ParseDuration(val)
 		if err != nil {
@@ -131,6 +143,36 @@ func setFileOption(opts *FileOptions, key, val string) error {
 			return fmt.Errorf("sni-chunk: %w", err)
 		}
 		opts.SNIChunk = n
+	case "fake-ttl":
+		n, err := strconv.Atoi(val)
+		if err != nil {
+			return fmt.Errorf("fake-ttl: %w", err)
+		}
+		opts.FakeTTL = n
+	case "fake-auto-ttl":
+		n, err := strconv.Atoi(val)
+		if err != nil {
+			return fmt.Errorf("fake-auto-ttl: %w", err)
+		}
+		opts.FakeAutoTTL = n
+	case "fake-bad-checksum":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return fmt.Errorf("fake-bad-checksum: %w", err)
+		}
+		opts.FakeBadChecksum = b
+	case "fake-bad-ts":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return fmt.Errorf("fake-bad-ts: %w", err)
+		}
+		opts.FakeBadTS = b
+	case "wrong-seq-offset":
+		n, err := strconv.ParseUint(val, 10, 32)
+		if err != nil {
+			return fmt.Errorf("wrong-seq-offset: %w", err)
+		}
+		opts.WrongSeqOffset = uint32(n)
 	default:
 		return fmt.Errorf("unknown key %q", key)
 	}

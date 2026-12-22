@@ -132,6 +132,16 @@ func sniNameRangeInExtension(ext []byte) (start, end int, ok bool) {
 }
 
 func SplitClientHelloRecord(record []byte, sniChunkBytes int) [][]byte {
+	return splitClientHelloRecord(record, sniChunkBytes, false)
+}
+
+// SplitClientHelloRecordRandom splits the ClientHello at the SNI hostname using
+// randomized chunk sizes in [1, maxSNIChunkBytes] when maxSNIChunkBytes > 1.
+func SplitClientHelloRecordRandom(record []byte, maxSNIChunkBytes int) [][]byte {
+	return splitClientHelloRecord(record, maxSNIChunkBytes, true)
+}
+
+func splitClientHelloRecord(record []byte, sniChunkBytes int, randomize bool) [][]byte {
 	if sniChunkBytes < 0 {
 		sniChunkBytes = 0
 	}
@@ -149,12 +159,17 @@ func SplitClientHelloRecord(record []byte, sniChunkBytes int) [][]byte {
 	if sniChunkBytes <= 0 {
 		out = append(out, record[s:e])
 	} else {
-		for i := s; i < e; i += sniChunkBytes {
-			j := i + sniChunkBytes
+		for i := s; i < e; {
+			step := sniChunkBytes
+			if randomize && sniChunkBytes > 1 {
+				step = 1 + rand.IntN(sniChunkBytes)
+			}
+			j := i + step
 			if j > e {
 				j = e
 			}
 			out = append(out, record[i:j])
+			i = j
 		}
 	}
 	if e < len(record) {
@@ -164,6 +179,62 @@ func SplitClientHelloRecord(record []byte, sniChunkBytes int) [][]byte {
 		return [][]byte{record}
 	}
 	return out
+}
+
+// SplitTLSRecord splits a single TLS handshake record (ContentType=22) into multiple
+// valid TLS handshake records at the SNI hostname boundary, so DPI that reassembles TCP
+// segments but only inspects the first TLS record cannot see the full SNI.
+func SplitTLSRecord(record []byte, sniChunkBytes int, randomize bool) ([][]byte, bool) {
+	if len(record) < 6 || record[0] != 22 {
+		return [][]byte{record}, false
+	}
+	recordLen := int(binary.BigEndian.Uint16(record[3:5]))
+	if recordLen <= 0 || len(record) != 5+recordLen {
+		return [][]byte{record}, false
+	}
+	s, e, ok := sniValueRange(record)
+	if !ok || e <= s || s < 5 || e > len(record) {
+		return [][]byte{record}, false
+	}
+	if sniChunkBytes <= 0 {
+		sniChunkBytes = DefaultSNIChunkBytes
+	}
+
+	verHi, verLo := record[1], record[2]
+	wrapRecord := func(body []byte) []byte {
+		rec := make([]byte, 5+len(body))
+		rec[0] = 22
+		rec[1] = verHi
+		rec[2] = verLo
+		binary.BigEndian.PutUint16(rec[3:5], uint16(len(body)))
+		copy(rec[5:], body)
+		return rec
+	}
+
+	// Choose split boundaries inside the handshake body (offsets relative to record, >= 5).
+	var out [][]byte
+	if s > 5 {
+		out = append(out, wrapRecord(record[5:s]))
+	}
+	for i := s; i < e; {
+		step := sniChunkBytes
+		if randomize && sniChunkBytes > 1 {
+			step = 1 + rand.IntN(sniChunkBytes)
+		}
+		j := i + step
+		if j > e {
+			j = e
+		}
+		out = append(out, wrapRecord(record[i:j]))
+		i = j
+	}
+	if e < len(record) {
+		out = append(out, wrapRecord(record[e:]))
+	}
+	if len(out) < 2 {
+		return [][]byte{record}, false
+	}
+	return out, true
 }
 
 func WriteClientHelloFragments(w io.Writer, frags [][]byte, delay time.Duration, tcp interface{ SetNoDelay(bool) error }, logEachFragment bool) error {

@@ -28,14 +28,22 @@ const (
 type FakeInjectiveConnection struct {
 	*connection.MonitorConnection
 
-	FakeData      []byte
-	FakeSent      atomic.Bool
-	T2aChan       chan string
-	BypassMethod  string
-	PeerSock      net.Conn
-	FakeRepeat    int
-	FakeDelay     time.Duration
-	FragmentDelay time.Duration
+	FakeData          []byte
+	FakeSent          atomic.Bool
+	T2aChan           chan string
+	BypassMethod      string
+	PeerSock          net.Conn
+	FakeRepeat        int
+	FakeDelay         time.Duration
+	FragmentDelay     time.Duration
+	FakeFragmentDelay time.Duration
+
+	// Decoy invalidation options (all opt-in; zero values preserve default wrong-seq behavior).
+	FakeTTL         int
+	FakeAutoTTL     int
+	FakeBadChecksum bool
+	FakeBadTS       bool
+	WrongSeqOffset  uint32
 
 	// FakeInjectInProgress is set while wrong-seq fake ClientHello is being sent (async off the nfqueue/WinDivert recv path).
 	FakeInjectInProgress atomic.Bool

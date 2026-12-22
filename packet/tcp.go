@@ -48,6 +48,31 @@ func IPv4DstAddr(raw []byte) net.IP {
 	return net.IP(raw[16:20])
 }
 
+// IPv4SrcKey extracts the 4-byte IPv4 source address without heap allocation.
+func IPv4SrcKey(raw []byte) ([4]byte, bool) {
+	if len(raw) < 16 {
+		return [4]byte{}, false
+	}
+	return [4]byte{raw[12], raw[13], raw[14], raw[15]}, true
+}
+
+// IPv4DstKey extracts the 4-byte IPv4 destination address without heap allocation.
+func IPv4DstKey(raw []byte) ([4]byte, bool) {
+	if len(raw) < 20 {
+		return [4]byte{}, false
+	}
+	return [4]byte{raw[16], raw[17], raw[18], raw[19]}, true
+}
+
+// IPv4KeyFromString parses an IPv4 address string into a 4-byte key.
+func IPv4KeyFromString(ip string) ([4]byte, bool) {
+	parsed := net.ParseIP(ip).To4()
+	if parsed == nil {
+		return [4]byte{}, false
+	}
+	return [4]byte{parsed[0], parsed[1], parsed[2], parsed[3]}, true
+}
+
 func IPv4TotalLen(raw []byte) uint16 {
 	if len(raw) < 4 {
 		return 0
@@ -74,6 +99,20 @@ func SetIPv4Ident(raw []byte, ident uint16) {
 		return
 	}
 	binary.BigEndian.PutUint16(raw[4:6], ident)
+}
+
+func IPv4TTL(raw []byte) uint8 {
+	if len(raw) < 9 || IPVersion(raw) != 4 {
+		return 0
+	}
+	return raw[8]
+}
+
+func SetIPv4TTL(raw []byte, ttl uint8) {
+	if len(raw) < 9 || IPVersion(raw) != 4 {
+		return
+	}
+	raw[8] = ttl
 }
 
 // ClearIPv4DontFragment clears the IPv4 DF bit (allows fragmentation when oversized).
@@ -183,9 +222,61 @@ func SetTCPFlag(raw []byte, flag string, value bool) {
 	}
 }
 
-func TCPPayload(raw []byte) []byte {
+// CorruptTCPTimestamp subtracts delta from the TCP Timestamps option (kind 8) TSval
+// so the destination server drops the decoy segment via RFC 7323 PAWS.
+func CorruptTCPTimestamp(raw []byte, delta uint32) bool {
 	ipHdrLen := IPHeaderLen(raw)
 	tcpHdrLen := TCPDataOffset(raw)
+	if ipHdrLen < 20 || tcpHdrLen <= 20 || len(raw) < ipHdrLen+tcpHdrLen {
+		return false
+	}
+	opts := raw[ipHdrLen+20 : ipHdrLen+tcpHdrLen]
+	for i := 0; i < len(opts); {
+		kind := opts[i]
+		if kind == 0 { // EOL
+			break
+		}
+		if kind == 1 { // NOP
+			i++
+			continue
+		}
+		if i+1 >= len(opts) {
+			break
+		}
+		optLen := int(opts[i+1])
+		if optLen < 2 || i+optLen > len(opts) {
+			break
+		}
+		if kind == 8 && optLen == 10 {
+			tsVal := binary.BigEndian.Uint32(opts[i+2 : i+6])
+			binary.BigEndian.PutUint32(opts[i+2:i+6], tsVal-delta)
+			return true
+		}
+		i += optLen
+	}
+	return false
+}
+
+// CorruptTCPChecksum inverts the TCP checksum bits so the destination kernel drops
+// the decoy segment while stateless DPI still parses it. Call after RecalculateIPv4AndTCPChecksums.
+func CorruptTCPChecksum(raw []byte) {
+	ipHdrLen := IPHeaderLen(raw)
+	if ipHdrLen < 20 || len(raw) < ipHdrLen+20 {
+		return
+	}
+	raw[ipHdrLen+16] ^= 0xff
+	raw[ipHdrLen+17] ^= 0xff
+}
+
+func TCPPayload(raw []byte) []byte {
+	ipHdrLen := IPHeaderLen(raw)
+	if ipHdrLen < 20 || len(raw) < ipHdrLen+20 {
+		return nil
+	}
+	tcpHdrLen := TCPDataOffset(raw)
+	if tcpHdrLen < 20 {
+		return nil
+	}
 	payloadStart := ipHdrLen + tcpHdrLen
 	if payloadStart >= len(raw) {
 		return nil
@@ -210,7 +301,7 @@ func TCPPayloadLen(raw []byte) int {
 	return 0
 }
 
-// SetTCPPayload replaces the TCP payload; returns a new slice or nil if headers are invalid.
+// SetTCPPayload replaces the TCP payload; returns a new slice or nil if headers are invalid or total exceeds 65535.
 func SetTCPPayload(raw []byte, payload []byte) []byte {
 	if len(raw) < 20 {
 		return nil
@@ -225,6 +316,9 @@ func SetTCPPayload(raw []byte, payload []byte) []byte {
 	}
 	headerTotal := ipHdrLen + tcpHdrLen
 	if headerTotal > len(raw) || headerTotal < ipHdrLen+20 {
+		return nil
+	}
+	if headerTotal+len(payload) > 65535 {
 		return nil
 	}
 

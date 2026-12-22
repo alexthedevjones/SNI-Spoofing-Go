@@ -26,6 +26,9 @@ func tcpChecksumIPv4(raw []byte) {
 	}
 	tcpSegment := raw[ipHdrLen:]
 	tcpLen := len(tcpSegment)
+	if tcpLen > 65535 {
+		return
+	}
 
 	tcpSegment[16] = 0
 	tcpSegment[17] = 0

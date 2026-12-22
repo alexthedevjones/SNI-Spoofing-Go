@@ -15,6 +15,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -31,20 +32,27 @@ const (
 	halfCloseDrainTimeout   = 2 * time.Second
 	maxConcurrentConns      = 512
 	StartReadyTimeout       = 15 * time.Second
+	minTemplatePoolSize     = 4
 )
 
 // Options controls one proxy run. Zero values are fine for booleans; the
 // caller must pick sensible defaults for durations and counts (see the CLI's
 // applyOptionDefaults for the source of truth).
 type Options struct {
-	FakeRepeat     int
-	FakeDelay      time.Duration
-	EnableFragment bool
-	FragmentDelay  time.Duration
-	SNIChunk       int
-	AckTimeout     time.Duration
-	Quiet          bool
-	Injector       injection.InjectorMode
+	FakeRepeat      int
+	FakeDelay       time.Duration
+	EnableFragment  bool
+	SplitTLSRecord  bool
+	FragmentDelay   time.Duration
+	SNIChunk        int
+	AckTimeout      time.Duration
+	Quiet           bool
+	Injector        injection.InjectorMode
+	FakeTTL         int
+	FakeAutoTTL     int
+	FakeBadChecksum bool
+	FakeBadTS       bool
+	WrongSeqOffset  uint32
 
 	// Logger receives info/error lines. Nil falls back to log.Default(),
 	// which the CLI relies on. The GUI passes a logger backed by a writer
@@ -73,7 +81,7 @@ type Ready struct {
 func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Ready) error {
 	logger := opts.logger()
 
-	fakeTemplates, err := buildFakeTemplates(cfg.FakeSNI, cfg.UTLSClientHello)
+	pool, err := newFakeTemplatePool(ctx, cfg.FakeSNI, cfg.UTLSClientHello)
 	if err != nil {
 		wrapped := fmt.Errorf("ClientHello build: %w", err)
 		if ready != nil {
@@ -175,8 +183,9 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Rea
 		acceptBackoff = 0
 
 		if tc, ok := incomingSock.(*net.TCPConn); ok {
-			tc.SetKeepAlive(true)
-			tc.SetKeepAlivePeriod(11 * time.Second)
+			_ = tc.SetNoDelay(true)
+			_ = tc.SetKeepAlive(true)
+			_ = tc.SetKeepAlivePeriod(11 * time.Second)
 		}
 
 		select {
@@ -188,9 +197,41 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Rea
 
 		go func() {
 			defer func() { <-sem }()
-			handleConnection(ctx, incomingSock, cfg, interfaceIPv4, fakeTemplates, fakeInjector, opts)
+			handleConnection(ctx, incomingSock, cfg, interfaceIPv4, pool, fakeInjector, opts)
 		}()
 	}
+}
+
+func newFakeConn(
+	interfaceIPv4, connectIP string, connectPort int, srcPort uint16,
+	fakeData []byte, bypassMethod string, incomingSock net.Conn, opts Options,
+) *injection.FakeInjectiveConnection {
+	conn := injection.NewFakeInjectiveConnection(
+		nil, interfaceIPv4, connectIP, srcPort, uint16(connectPort),
+		fakeData, bypassMethod, incomingSock, opts.FakeRepeat, opts.FakeDelay, opts.FragmentDelay,
+	)
+	conn.FakeTTL = opts.FakeTTL
+	conn.FakeAutoTTL = opts.FakeAutoTTL
+	conn.FakeBadChecksum = opts.FakeBadChecksum
+	conn.FakeBadTS = opts.FakeBadTS
+	conn.WrongSeqOffset = opts.WrongSeqOffset
+	return conn
+}
+
+func candidateConnectIPs(cfg *config.Config) []string {
+	if len(cfg.ConnectIPv4s) == 0 {
+		return []string{cfg.ConnectIP}
+	}
+	ips := make([]string, 0, len(cfg.ConnectIPv4s))
+	if cfg.ConnectIP != "" {
+		ips = append(ips, cfg.ConnectIP)
+	}
+	for _, ip := range cfg.ConnectIPv4s {
+		if ip != "" && ip != cfg.ConnectIP {
+			ips = append(ips, ip)
+		}
+	}
+	return ips
 }
 
 func handleConnection(
@@ -198,7 +239,7 @@ func handleConnection(
 	incomingSock net.Conn,
 	cfg *config.Config,
 	interfaceIPv4 string,
-	fakeTemplates [][]byte,
+	pool *fakeTemplatePool,
 	fakeInjector injection.TCPInjector,
 	opts Options,
 ) {
@@ -229,16 +270,54 @@ func handleConnection(
 		_ = incomingSock.Close()
 	}()
 
-	fakeData := cloneFakeClientHello(fakeTemplates)
-
-	var err error
-	outgoingSock, conn, _, err = dialOutgoing(
-		interfaceIPv4, cfg.ConnectIP, cfg.ConnectPort,
-		fakeData, "wrong_seq", opts.FakeRepeat, opts.FakeDelay, opts.FragmentDelay, incomingSock, fakeInjector,
-	)
+	fakeData, err := pool.Next()
 	if err != nil {
 		if !opts.Quiet {
-			logger.Printf("error: failed to connect to %s:%d: %v", cfg.ConnectIP, cfg.ConnectPort, err)
+			logger.Printf("error: clone fake ClientHello: %v", err)
+		}
+		return
+	}
+
+	// Overlap reading the client's real ClientHello with the upstream TCP handshake
+	// and fake-ACK wait whenever fragmentation or TLS record splitting is enabled.
+	type chReadResult struct {
+		rec []byte
+		err error
+	}
+	var chReadCh chan chReadResult
+	needFragment := opts.EnableFragment || opts.SplitTLSRecord
+	if needFragment {
+		chReadCh = make(chan chReadResult, 1)
+		go func() {
+			if err := incomingSock.SetReadDeadline(time.Now().Add(firstClientHelloTimeout)); err != nil {
+				chReadCh <- chReadResult{err: err}
+				return
+			}
+			rec, rerr := packet.ReadFirstTLSRecord(incomingSock)
+			_ = incomingSock.SetReadDeadline(time.Time{})
+			chReadCh <- chReadResult{rec: rec, err: rerr}
+		}()
+	}
+
+	var dialErr error
+	for _, targetIP := range candidateConnectIPs(cfg) {
+		if ctx.Err() != nil {
+			return
+		}
+		outgoingSock, conn, _, dialErr = dialOutgoing(
+			interfaceIPv4, targetIP, cfg.ConnectPort,
+			fakeData, "wrong_seq", incomingSock, fakeInjector, opts,
+		)
+		if dialErr == nil {
+			break
+		}
+		if !opts.Quiet {
+			logger.Printf("warn: connect %s:%d failed: %v", targetIP, cfg.ConnectPort, dialErr)
+		}
+	}
+	if dialErr != nil {
+		if !opts.Quiet {
+			logger.Printf("error: failed to connect to %s:%d: %v", cfg.ConnectIP, cfg.ConnectPort, dialErr)
 		}
 		return
 	}
@@ -251,11 +330,6 @@ func handleConnection(
 	conn.Mu.Lock()
 	conn.Sock = outgoingSock
 	conn.Mu.Unlock()
-
-	if tc, ok := outgoingSock.(*net.TCPConn); ok {
-		tc.SetKeepAlive(true)
-		tc.SetKeepAlivePeriod(11 * time.Second)
-	}
 
 	timer := time.NewTimer(opts.AckTimeout)
 	defer timer.Stop()
@@ -293,8 +367,20 @@ func handleConnection(
 		}
 	}
 
-	if opts.EnableFragment {
-		if err := forwardFragmentedClientHello(incomingSock, outgoingSock, opts.FragmentDelay, opts.SNIChunk, false, !opts.Quiet, logger); err != nil {
+	if needFragment {
+		var res chReadResult
+		select {
+		case res = <-chReadCh:
+		case <-ctx.Done():
+			return
+		}
+		if res.err != nil {
+			if !opts.Quiet {
+				logger.Printf("error: ClientHello read: %v", res.err)
+			}
+			return
+		}
+		if err := writeFragmentedClientHello(outgoingSock, res.rec, opts.FragmentDelay, opts.SNIChunk, opts.SplitTLSRecord, false, !opts.Quiet, logger); err != nil {
 			if !opts.Quiet {
 				logger.Printf("error: ClientHello fragment: %v", err)
 			}
@@ -325,7 +411,24 @@ func handleConnection(
 	<-done
 }
 
-func buildFakeTemplates(fakeSNI, utlsName string) ([][]byte, error) {
+type fakeTemplateEntry struct {
+	sni string
+	rec []byte
+}
+
+// fakeTemplatePool serves cloned fake ClientHello records without blocking handshakes,
+// refreshing uTLS templates asynchronously in the background so key_share, GREASE,
+// and Chrome extension permutations rotate over time.
+type fakeTemplatePool struct {
+	ctx           context.Context
+	legacy        bool
+	clientHelloID utls.ClientHelloID
+	mu            sync.RWMutex
+	entries       []fakeTemplateEntry
+	refreshSem    chan struct{}
+}
+
+func newFakeTemplatePool(ctx context.Context, fakeSNI, utlsName string) (*fakeTemplatePool, error) {
 	var snis []string
 	for _, part := range strings.Split(fakeSNI, ",") {
 		if s := strings.TrimSpace(part); s != "" {
@@ -344,53 +447,105 @@ func buildFakeTemplates(fakeSNI, utlsName string) ([][]byte, error) {
 		}
 		clientHelloID = id
 	}
-	templates := make([][]byte, 0, len(snis))
-	for _, sni := range snis {
-		var (
-			rec []byte
-			err error
-		)
-		if legacy {
-			rec, err = packet.BuildLegacyClientHelloRecord(sni)
-		} else {
-			rec, err = packet.BuildClientHelloRecord(sni, clientHelloID)
-		}
+
+	poolSize := len(snis)
+	if !legacy && poolSize < minTemplatePoolSize {
+		poolSize = minTemplatePoolSize
+	}
+
+	p := &fakeTemplatePool{
+		ctx:           ctx,
+		legacy:        legacy,
+		clientHelloID: clientHelloID,
+		entries:       make([]fakeTemplateEntry, 0, poolSize),
+		refreshSem:    make(chan struct{}, 1),
+	}
+	for i := 0; i < poolSize; i++ {
+		sni := snis[i%len(snis)]
+		rec, err := p.buildOne(sni)
 		if err != nil {
 			return nil, err
 		}
-		templates = append(templates, rec)
+		p.entries = append(p.entries, fakeTemplateEntry{sni: sni, rec: rec})
 	}
-	return templates, nil
+	return p, nil
 }
 
-func cloneFakeClientHello(templates [][]byte) []byte {
-	tpl := templates[0]
-	if len(templates) > 1 {
-		tpl = templates[mrand.IntN(len(templates))]
+func (p *fakeTemplatePool) buildOne(sni string) ([]byte, error) {
+	if p.legacy {
+		return packet.BuildLegacyClientHelloRecord(sni)
 	}
+	return packet.BuildClientHelloRecord(sni, p.clientHelloID)
+}
+
+func (p *fakeTemplatePool) Next() ([]byte, error) {
+	p.mu.RLock()
+	idx := 0
+	if len(p.entries) > 1 {
+		idx = mrand.IntN(len(p.entries))
+	}
+	tpl := p.entries[idx].rec
+	sni := p.entries[idx].sni
+	p.mu.RUnlock()
+
+	out, err := cloneFakeRecord(tpl)
+	if err != nil {
+		return nil, err
+	}
+
+	// Best-effort background rotation of this slot for fresh key_share/GREASE/extension order.
+	if !p.legacy && p.ctx.Err() == nil {
+		select {
+		case p.refreshSem <- struct{}{}:
+			go func(slot int, host string) {
+				defer func() { <-p.refreshSem }()
+				if p.ctx.Err() != nil {
+					return
+				}
+				rec, err := p.buildOne(host)
+				if err != nil {
+					return
+				}
+				p.mu.Lock()
+				p.entries[slot].rec = rec
+				p.mu.Unlock()
+			}(idx, sni)
+		default:
+		}
+	}
+	return out, nil
+}
+
+func cloneFakeRecord(tpl []byte) ([]byte, error) {
 	out := make([]byte, len(tpl))
 	copy(out, tpl)
 	if len(out) >= 43 {
-		_, _ = crand.Read(out[11:43])
+		if _, err := crand.Read(out[11:43]); err != nil {
+			return nil, err
+		}
 	}
 	if len(out) >= 76 && out[43] == 32 {
-		_, _ = crand.Read(out[44:76])
+		if _, err := crand.Read(out[44:76]); err != nil {
+			return nil, err
+		}
 	}
-	return out
+	return out, nil
 }
 
-func forwardFragmentedClientHello(incoming, outgoing net.Conn, delay time.Duration, sniChunkBytes int, logEachFragment, logSummary bool, logger *log.Logger) error {
-	if err := incoming.SetReadDeadline(time.Now().Add(firstClientHelloTimeout)); err != nil {
-		return err
+func writeFragmentedClientHello(outgoing net.Conn, rec []byte, delay time.Duration, sniChunkBytes int, splitTLSRecord, logEachFragment, logSummary bool, logger *log.Logger) error {
+	var frags [][]byte
+	mode := "tcp"
+	if splitTLSRecord {
+		if split, ok := packet.SplitTLSRecord(rec, sniChunkBytes, true); ok {
+			frags = split
+			mode = "tls-record"
+		}
 	}
-	rec, err := packet.ReadFirstTLSRecord(incoming)
-	_ = incoming.SetReadDeadline(time.Time{})
-	if err != nil {
-		return err
+	if len(frags) == 0 {
+		frags = packet.SplitClientHelloRecordRandom(rec, sniChunkBytes)
 	}
-	frags := packet.SplitClientHelloRecord(rec, sniChunkBytes)
 	if logSummary {
-		logger.Printf("fragment: %d write(s), sni-chunk=%d, delay=%v", nonEmptyFragments(frags), sniChunkBytes, delay)
+		logger.Printf("fragment (%s): %d write(s), sni-chunk=%d, delay=%v", mode, nonEmptyFragments(frags), sniChunkBytes, delay)
 	}
 	var tcpFrag *net.TCPConn
 	if tc, ok := outgoing.(*net.TCPConn); ok {

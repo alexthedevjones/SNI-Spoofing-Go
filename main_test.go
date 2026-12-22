@@ -60,7 +60,7 @@ enable-fragment = true
 	if fakeRepeat != 1 || fakeDelay != 0 || ackTimeout != 2*time.Second {
 		t.Fatalf("numeric defaults repeat=%d fakeDelay=%v ackTimeout=%v", fakeRepeat, fakeDelay, ackTimeout)
 	}
-	if !enableFragment || fragmentDelay != 500*time.Millisecond || sniChunk != packet.DefaultSNIChunkBytes {
+	if !enableFragment || fragmentDelay != 20*time.Millisecond || sniChunk != packet.DefaultSNIChunkBytes {
 		t.Fatalf("fragment defaults enable=%v delay=%v chunk=%d", enableFragment, fragmentDelay, sniChunk)
 	}
 }

@@ -89,15 +89,25 @@ func openBPF(ifaceName string) (fd, bufLen, dlt int, err error) {
 
 // setBPFFilter installs a coarse capture filter (best-effort). Exact 4-tuple matching is done
 // in userspace, so correctness never depends on this filter.
-func setBPFFilter(fd, linkLen int, connectIP string) error {
-	ip := net.ParseIP(connectIP).To4()
-	if ip == nil {
-		return fmt.Errorf("connect IP is not IPv4: %q", connectIP)
+func setBPFFilter(fd, linkLen int, connectIPs []string) error {
+	hosts := make([][4]byte, 0, len(connectIPs))
+	for _, s := range connectIPs {
+		ip := net.ParseIP(s).To4()
+		if ip == nil {
+			return fmt.Errorf("connect IP is not IPv4: %q", s)
+		}
+		var h [4]byte
+		copy(h[:], ip)
+		hosts = append(hosts, h)
+		if len(hosts) == 16 {
+			break
+		}
 	}
-	var host [4]byte
-	copy(host[:], ip)
+	if len(hosts) == 0 {
+		return fmt.Errorf("no IPv4 connect hosts")
+	}
 
-	insns, err := bpf.Assemble(buildTCPHostFilter(linkLen, host))
+	insns, err := bpf.Assemble(buildTCPHostsFilter(linkLen, hosts))
 	if err != nil {
 		return err
 	}
@@ -109,27 +119,48 @@ func setBPFFilter(fd, linkLen int, connectIP string) error {
 	return ioctlStruct(fd, unix.BIOCSETF, unsafe.Pointer(&p))
 }
 
-// buildTCPHostFilter matches IPv4 TCP segments whose source or destination is host. linkLen is
-// the link-layer header size; an EtherType guard is added only for Ethernet (linkLen == 14).
+// buildTCPHostFilter matches IPv4 TCP segments whose source or destination is host.
 func buildTCPHostFilter(linkLen int, host [4]byte) []bpf.Instruction {
-	k := binary.BigEndian.Uint32(host[:])
-	const accept, drop = 0x40000, 0
+	return buildTCPHostsFilter(linkLen, [][4]byte{host})
+}
+
+// buildTCPHostsFilter matches IPv4 TCP segments whose source or destination is in hosts.
+// Capture length is capped to linkLen+128 so bulk TLS payloads are not copied to userspace.
+func buildTCPHostsFilter(linkLen int, hosts [][4]byte) []bpf.Instruction {
+	accept := uint32(linkLen + 128)
+	const drop = 0
+	n := len(hosts)
 	var ins []bpf.Instruction
+	base := 0
+	if linkLen == 14 {
+		base = 2
+	}
+	dropIdx := base + 4 + 2*n
+	acceptIdx := dropIdx + 1
+
 	if linkLen == 14 {
 		ins = append(ins,
 			bpf.LoadAbsolute{Off: 12, Size: 2},
-			bpf.JumpIf{Cond: bpf.JumpEqual, Val: 0x0800, SkipFalse: 7}, // not IPv4 -> drop
+			bpf.JumpIf{Cond: bpf.JumpEqual, Val: 0x0800, SkipFalse: uint8(dropIdx - 2)},
 		)
 	}
 	ins = append(ins,
 		bpf.LoadAbsolute{Off: uint32(linkLen + 9), Size: 1},
-		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 6, SkipFalse: 5}, // not TCP -> drop
-		bpf.LoadAbsolute{Off: uint32(linkLen + 12), Size: 4},  // src IP
-		bpf.JumpIf{Cond: bpf.JumpEqual, Val: k, SkipTrue: 2},  // src == host -> accept
-		bpf.LoadAbsolute{Off: uint32(linkLen + 16), Size: 4},  // dst IP
-		bpf.JumpIf{Cond: bpf.JumpEqual, Val: k, SkipFalse: 1}, // dst != host -> drop
-		bpf.RetConstant{Val: accept},
+		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 6, SkipFalse: uint8(dropIdx - (base + 2))},
+		bpf.LoadAbsolute{Off: uint32(linkLen + 12), Size: 4}, // src IP
+	)
+	for _, h := range hosts {
+		idx := len(ins)
+		ins = append(ins, bpf.JumpIf{Cond: bpf.JumpEqual, Val: binary.BigEndian.Uint32(h[:]), SkipTrue: uint8(acceptIdx - idx - 1)})
+	}
+	ins = append(ins, bpf.LoadAbsolute{Off: uint32(linkLen + 16), Size: 4}) // dst IP
+	for _, h := range hosts {
+		idx := len(ins)
+		ins = append(ins, bpf.JumpIf{Cond: bpf.JumpEqual, Val: binary.BigEndian.Uint32(h[:]), SkipTrue: uint8(acceptIdx - idx - 1)})
+	}
+	ins = append(ins,
 		bpf.RetConstant{Val: drop},
+		bpf.RetConstant{Val: accept},
 	)
 	return ins
 }

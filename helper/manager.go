@@ -59,10 +59,16 @@ func (m *Manager) Ensure(ctx context.Context, progress ProgressFunc) (*Client, e
 		return nil, err
 	}
 
+	tokenFile, err := writeTokenFile(token)
+	if err != nil {
+		return nil, fmt.Errorf("create helper token file: %w", err)
+	}
+	defer os.Remove(tokenFile)
+
 	args := []string{
 		"-helper",
 		"-listen", addr,
-		"-token", token,
+		"-token-file", tokenFile,
 		"-parent-pid", strconv.Itoa(os.Getpid()),
 	}
 	if m.guiEventName != "" {
@@ -88,6 +94,29 @@ func (m *Manager) Ensure(ctx context.Context, progress ProgressFunc) (*Client, e
 	m.client = client
 	m.mu.Unlock()
 	return client, nil
+}
+
+func writeTokenFile(token string) (string, error) {
+	f, err := os.CreateTemp("", "sni-spoofing-token-*")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if err := os.Chmod(path, 0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if _, err := f.WriteString(token); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return path, nil
 }
 
 // Stop sends stop to the existing helper without spawning a new one.

@@ -22,10 +22,9 @@ const windowsConnectTimeout = 10 * time.Second
 func dialOutgoing(
 	interfaceIPv4, connectIP string, connectPort int,
 	fakeData []byte, bypassMethod string,
-	fakeRepeat int,
-	fakeDelay, fragmentDelay time.Duration,
 	incomingSock net.Conn,
 	fakeInjector injection.TCPInjector,
+	opts Options,
 ) (outgoingSock net.Conn, conn *injection.FakeInjectiveConnection, srcPort uint16, err error) {
 
 	if net.ParseIP(interfaceIPv4).To4() == nil {
@@ -69,10 +68,7 @@ func dialOutgoing(
 		return nil, nil, 0, fmt.Errorf("getsockname: unexpected address type %T", lsa)
 	}
 
-	conn = injection.NewFakeInjectiveConnection(
-		nil, interfaceIPv4, connectIP, srcPort, uint16(connectPort),
-		fakeData, bypassMethod, incomingSock, fakeRepeat, fakeDelay, fragmentDelay,
-	)
+	conn = newFakeConn(interfaceIPv4, connectIP, connectPort, srcPort, fakeData, bypassMethod, incomingSock, opts)
 	fakeInjector.RegisterConn(conn)
 
 	raddr := &syscall.SockaddrInet4{

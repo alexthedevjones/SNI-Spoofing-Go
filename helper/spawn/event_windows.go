@@ -3,6 +3,8 @@
 package spawn
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 
@@ -15,7 +17,11 @@ var guiEventHandle windows.Handle
 
 // CreateGUIEvent creates a manual-reset event the GUI holds until exit.
 func CreateGUIEvent() (string, error) {
-	name := fmt.Sprintf("Local\\SNI-Spoofing-GUI-%d", os.Getpid())
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", err
+	}
+	name := fmt.Sprintf("Local\\SNI-Spoofing-GUI-%d-%s", os.Getpid(), hex.EncodeToString(rnd[:]))
 	ptr, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return "", err

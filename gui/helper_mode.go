@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"sni-spoofing-go/helper"
 )
@@ -11,18 +12,28 @@ import (
 func runHelperMode() {
 	fs := flag.NewFlagSet("helper", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	var listen, token, guiEvent string
+	var listen, token, tokenFile, guiEvent string
 	var parentPID int
 	fs.StringVar(&listen, "listen", "", "TCP listen address")
-	fs.StringVar(&token, "token", "", "auth token")
+	fs.StringVar(&token, "token", "", "auth token (deprecated; prefer -token-file)")
+	fs.StringVar(&tokenFile, "token-file", "", "path to 0600 file containing auth token")
 	fs.IntVar(&parentPID, "parent-pid", 0, "GUI process id to watch")
 	fs.StringVar(&guiEvent, "gui-event", "", "named event held open by the GUI")
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		fmt.Fprintln(os.Stderr, "helper flags:", err)
 		os.Exit(2)
 	}
+	if token == "" && tokenFile != "" {
+		b, err := os.ReadFile(tokenFile)
+		_ = os.Remove(tokenFile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "helper read token-file:", err)
+			os.Exit(2)
+		}
+		token = strings.TrimSpace(string(b))
+	}
 	if listen == "" || token == "" {
-		fmt.Fprintln(os.Stderr, "helper mode requires -listen ADDR and -token TOKEN")
+		fmt.Fprintln(os.Stderr, "helper mode requires -listen ADDR and -token-file PATH (or -token TOKEN)")
 		os.Exit(2)
 	}
 	helper.LogHelperStartup(listen, parentPID, guiEvent, os.Args)

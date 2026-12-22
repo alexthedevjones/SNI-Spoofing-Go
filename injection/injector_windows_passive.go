@@ -5,6 +5,7 @@ package injection
 import (
 	"fmt"
 	"log"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -145,12 +146,15 @@ func (f *passiveWinDivertInjector) onPacket(raw []byte) {
 	if len(raw) < 40 || packet.IPVersion(raw) != 4 {
 		return
 	}
-	srcIP := packet.IPv4SrcAddr(raw).String()
-	dstIP := packet.IPv4DstAddr(raw).String()
+	srcKey, okSrc := packet.IPv4SrcKey(raw)
+	dstKey, okDst := packet.IPv4DstKey(raw)
+	if !okSrc || !okDst {
+		return
+	}
 	srcPort := packet.TCPSrcPort(raw)
 	dstPort := packet.TCPDstPort(raw)
 
-	conn, outbound, ok := f.lookupConnQuad(srcIP, srcPort, dstIP, dstPort)
+	conn, outbound, ok := f.lookupConnQuad(srcKey, srcPort, dstKey, dstPort)
 	if !ok {
 		return
 	}
@@ -167,48 +171,49 @@ func (f *passiveWinDivertInjector) onPacket(raw []byte) {
 	}
 }
 
-func (f *passiveWinDivertInjector) lookupConnQuad(srcIP string, srcPort uint16, dstIP string, dstPort uint16) (conn *FakeInjectiveConnection, outbound bool, ok bool) {
-	idOut := connection.ConnID{SrcIP: srcIP, SrcPort: srcPort, DstIP: dstIP, DstPort: dstPort}
+func (f *passiveWinDivertInjector) lookupConnQuad(srcKey [4]byte, srcPort uint16, dstKey [4]byte, dstPort uint16) (conn *FakeInjectiveConnection, outbound bool, ok bool) {
+	idOut := connection.ConnID{SrcIP: srcKey, SrcPort: srcPort, DstIP: dstKey, DstPort: dstPort}
 	if v, ok := f.Connections.Load(idOut); ok {
 		return v.(*FakeInjectiveConnection), true, true
 	}
-	idIn := connection.ConnID{SrcIP: dstIP, SrcPort: dstPort, DstIP: srcIP, DstPort: srcPort}
+	idIn := connection.ConnID{SrcIP: dstKey, SrcPort: dstPort, DstIP: srcKey, DstPort: srcPort}
 	if v, ok := f.Connections.Load(idIn); ok {
 		return v.(*FakeInjectiveConnection), false, true
 	}
 	if v, ok := f.byLocalPort.Load(srcPort); ok {
 		c := v.(*FakeInjectiveConnection)
-		if ipv4Equal(dstIP, c.DstIP) && dstPort == c.DstPort {
-			f.bindObservedTuple(c, srcIP, srcPort)
+		if dstKey == c.DstIPKey && dstPort == c.DstPort {
+			f.bindObservedTuple(c, srcKey, srcPort)
 			return c, true, true
 		}
 	}
 	if v, ok := f.byLocalPort.Load(dstPort); ok {
 		c := v.(*FakeInjectiveConnection)
-		if ipv4Equal(srcIP, c.DstIP) && srcPort == c.DstPort {
+		if srcKey == c.DstIPKey && srcPort == c.DstPort {
 			return c, false, true
 		}
 	}
 	return nil, false, false
 }
 
-func (f *passiveWinDivertInjector) bindObservedTuple(conn *FakeInjectiveConnection, srcIP string, srcPort uint16) {
+func (f *passiveWinDivertInjector) bindObservedTuple(conn *FakeInjectiveConnection, srcKey [4]byte, srcPort uint16) {
 	if srcPort == 0 {
 		return
 	}
 	conn.Mu.Lock()
 	defer conn.Mu.Unlock()
-	if conn.SrcPort == srcPort && ipv4Equal(conn.SrcIP, srcIP) {
+	if conn.SrcPort == srcPort && conn.SrcIPKey == srcKey {
 		return
 	}
 	oldID := conn.ID
 	oldPort := conn.SrcPort
-	conn.SrcIP = srcIP
+	conn.SrcIP = net.IP(srcKey[:]).String()
+	conn.SrcIPKey = srcKey
 	conn.SrcPort = srcPort
 	conn.ID = connection.ConnID{
-		SrcIP:   srcIP,
+		SrcIP:   srcKey,
 		SrcPort: srcPort,
-		DstIP:   conn.DstIP,
+		DstIP:   conn.DstIPKey,
 		DstPort: conn.DstPort,
 	}
 	f.Connections.CompareAndDelete(oldID, conn)
@@ -254,6 +259,7 @@ func (f *passiveWinDivertInjector) onInboundPacket(raw []byte, conn *FakeInjecti
 			return
 		}
 		conn.SynAckSeq = int64(seqNum)
+		conn.SynAckTTL = packet.IPv4TTL(raw)
 		return
 	}
 
@@ -351,11 +357,12 @@ func (f *passiveWinDivertInjector) runFakeInjection(rawCopy []byte, conn *FakeIn
 	if segPerInject < 1 {
 		segPerInject = 1
 	}
+	var identCounter uint16
 	for i := 0; i < repeat; i++ {
 		if !conn.IsMonitoring() {
 			return
 		}
-		if err := injectWrongSeqClientHello(f.nicMTU, rawCopy, conn, conn.IsMonitoring, f.sendPacket); err != nil {
+		if err := injectWrongSeqClientHello(f.nicMTU, rawCopy, conn, &identCounter, conn.IsMonitoring, f.sendPacket); err != nil {
 			if err == errInjectionCanceled {
 				return
 			}
@@ -366,7 +373,7 @@ func (f *passiveWinDivertInjector) runFakeInjection(rawCopy []byte, conn *FakeIn
 			return
 		}
 		log.Printf("injector: fake ClientHello sent (%d/%d, %d bytes, %d segment(s))", i+1, repeat, total, segPerInject)
-		if i+1 < repeat && conn.FakeDelay > 0 && !sleepWhileContinue(conn.FakeDelay, conn.IsMonitoring) {
+		if i+1 < repeat && conn.FakeDelay > 0 && !sleepWhileContinue(jitterDuration(conn.FakeDelay), conn.IsMonitoring) {
 			return
 		}
 	}

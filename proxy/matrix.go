@@ -20,6 +20,7 @@ import (
 	"sni-spoofing-go/config"
 	"sni-spoofing-go/injection"
 	"sni-spoofing-go/packet"
+	"sni-spoofing-go/privilege"
 )
 
 const MethodMatrixCaseDelay = 2 * time.Second
@@ -165,10 +166,16 @@ func RunMethodMatrix(
 // suppressed. Matrix opts already set Quiet + a discard logger for proxy
 // lines, but injection/ still writes to log.Default(); redirect it for
 // the duration of the case so -test output stays a clean table.
+var logOutputMu sync.Mutex
+
 func runMethodE2EQuiet(parent context.Context, cfg *config.Config, opts Options) error {
+	logOutputMu.Lock()
 	prev := log.Writer()
 	log.SetOutput(io.Discard)
-	defer log.SetOutput(prev)
+	defer func() {
+		log.SetOutput(prev)
+		logOutputMu.Unlock()
+	}()
 	return runMethodE2E(parent, cfg, opts)
 }
 
@@ -394,8 +401,10 @@ func methodTestRootCAs() *x509.CertPool {
 			pool = x509.NewCertPool()
 		}
 
-		appended := appendCertFiles(pool, caBundleCandidates())
-		appended = appendCertDirs(pool, caDirCandidates()) || appended
+		elevated, _ := privilege.IsElevated()
+		allowEnvCA := !elevated || !systemOK
+		appended := appendCertFiles(pool, caBundleCandidates(allowEnvCA))
+		appended = appendCertDirs(pool, caDirCandidates(allowEnvCA)) || appended
 		if systemOK || appended {
 			testRootCAs = pool
 		}
@@ -403,9 +412,13 @@ func methodTestRootCAs() *x509.CertPool {
 	return testRootCAs
 }
 
-func caBundleCandidates() []string {
+func caBundleCandidates(allowEnv bool) []string {
+	var envFile string
+	if allowEnv {
+		envFile = os.Getenv("SSL_CERT_FILE")
+	}
 	return []string{
-		os.Getenv("SSL_CERT_FILE"),
+		envFile,
 		"/data/data/com.termux/files/usr/etc/tls/cert.pem",
 		"/data/data/com.termux/files/usr/etc/ssl/cert.pem",
 		"/etc/ssl/certs/ca-certificates.crt",
@@ -416,9 +429,13 @@ func caBundleCandidates() []string {
 	}
 }
 
-func caDirCandidates() []string {
+func caDirCandidates(allowEnv bool) []string {
+	var envDir string
+	if allowEnv {
+		envDir = os.Getenv("SSL_CERT_DIR")
+	}
 	return []string{
-		os.Getenv("SSL_CERT_DIR"),
+		envDir,
 		"/data/data/com.termux/files/usr/etc/tls/certs",
 		"/data/data/com.termux/files/usr/etc/ssl/certs",
 		"/etc/ssl/certs",

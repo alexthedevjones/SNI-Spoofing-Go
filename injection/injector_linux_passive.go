@@ -19,7 +19,10 @@ import (
 	"sni-spoofing-go/packet"
 )
 
-const ethernetHeaderLen = 14
+const (
+	ethernetHeaderLen = 14
+	passiveSnapLen    = ethernetHeaderLen + 128 // Ethernet + max 60B IPv4 + max 60B TCP headers
+)
 
 type passiveFakeTcpInjector struct {
 	fd      int
@@ -41,10 +44,12 @@ type passiveFakeTcpInjector struct {
 	injectorReady chan struct{}
 	closeOnce     sync.Once
 	sendMu        sync.Mutex
+	sendBuf       []byte
 }
 
 func newPassiveFakeTcpInjector(interfaceIP string, connectIPv4s []string, connectPort uint16) (TCPInjector, error) {
-	if len(connectIPv4s) == 0 {
+	ips := uniqueIPv4Strings(connectIPv4s)
+	if len(ips) == 0 {
 		return nil, fmt.Errorf("no upstream IPv4 addresses")
 	}
 	iface, err := interfaceByIPv4(interfaceIP)
@@ -76,7 +81,7 @@ func newPassiveFakeTcpInjector(interfaceIP string, connectIPv4s []string, connec
 	}
 	tv := unix.NsecToTimeval((100 * time.Millisecond).Nanoseconds())
 	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv)
-	if err := attachPassiveHostFilter(fd, connectIPv4s[0]); err != nil {
+	if err := attachPassiveHostFilter(fd, ips); err != nil {
 		log.Printf("passive: filter not installed (%v); filtering in userspace", err)
 	}
 
@@ -85,18 +90,19 @@ func newPassiveFakeTcpInjector(interfaceIP string, connectIPv4s []string, connec
 	if mtu == 0 {
 		log.Printf("injector: fallback MSS %d", fallbackTCPPayloadMax)
 	}
-	log.Printf("passive: AF_PACKET iface=%s mtu=%d", iface.Name, mtu)
+	log.Printf("passive: AF_PACKET iface=%s mtu=%d targets=%d", iface.Name, mtu, len(ips))
 
 	return &passiveFakeTcpInjector{
 		fd:            fd,
 		ifindex:       iface.Index,
 		localIP:       interfaceIP,
-		connectIP:     connectIPv4s[0],
+		connectIP:     ips[0],
 		connectPort:   connectPort,
 		nicMTU:        mtu,
 		ctx:           ctx,
 		cancel:        cancel,
 		injectorReady: make(chan struct{}),
+		sendBuf:       make([]byte, 0, 2048),
 	}, nil
 }
 
@@ -136,7 +142,7 @@ func interfaceByIPv4(localIPv4 string) (*net.Interface, error) {
 
 func (f *passiveFakeTcpInjector) Start() error {
 	close(f.injectorReady)
-	buf := make([]byte, 65536)
+	buf := make([]byte, 2048)
 	var backoff time.Duration
 	for {
 		if f.ctx.Err() != nil {
@@ -204,17 +210,15 @@ func (f *passiveFakeTcpInjector) onFrame(frame []byte) {
 		return
 	}
 
-	src := packet.IPv4SrcAddr(raw)
-	dst := packet.IPv4DstAddr(raw)
-	if src == nil || dst == nil {
+	srcKey, okSrc := packet.IPv4SrcKey(raw)
+	dstKey, okDst := packet.IPv4DstKey(raw)
+	if !okSrc || !okDst {
 		return
 	}
-	srcIP := src.String()
-	dstIP := dst.String()
 	srcPort := packet.TCPSrcPort(raw)
 	dstPort := packet.TCPDstPort(raw)
 
-	conn, outbound, ok := f.lookupConnQuad(srcIP, srcPort, dstIP, dstPort)
+	conn, outbound, ok := f.lookupConnQuad(srcKey, srcPort, dstKey, dstPort)
 	if !ok {
 		return
 	}
@@ -234,24 +238,54 @@ func (f *passiveFakeTcpInjector) onFrame(frame []byte) {
 	}
 }
 
-func attachPassiveHostFilter(fd int, connectIP string) error {
-	ip := net.ParseIP(connectIP).To4()
-	if ip == nil {
-		return fmt.Errorf("connect IP is not IPv4: %q", connectIP)
+func buildPassiveHostFilter(connectIPs []string) ([]syscall.SockFilter, error) {
+	hosts := make([]uint32, 0, len(connectIPs))
+	for _, s := range connectIPs {
+		ip := net.ParseIP(s).To4()
+		if ip == nil {
+			return nil, fmt.Errorf("connect IP is not IPv4: %q", s)
+		}
+		hosts = append(hosts, binary.BigEndian.Uint32(ip))
+		if len(hosts) == 16 {
+			break // keep classic BPF jump offsets within uint8
+		}
 	}
-	host := binary.BigEndian.Uint32(ip)
-	const accept = 0x40000
-	filter := []syscall.SockFilter{
-		{Code: 0x28, K: 12},            // ldh [12] EtherType
-		{Code: 0x15, Jf: 7, K: 0x0800}, // IPv4
-		{Code: 0x30, K: 23},            // ldb [23] protocol
-		{Code: 0x15, Jf: 5, K: 6},      // TCP
-		{Code: 0x20, K: 26},            // ldw [26] src IPv4
-		{Code: 0x15, Jt: 2, K: host},   // src == host -> accept
-		{Code: 0x20, K: 30},            // ldw [30] dst IPv4
-		{Code: 0x15, Jf: 1, K: host},   // dst == host -> accept
-		{Code: 0x06, K: accept},        // accept
-		{Code: 0x06, K: 0},             // drop
+	if len(hosts) == 0 {
+		return nil, fmt.Errorf("no valid IPv4 hosts")
+	}
+
+	n := len(hosts)
+	dropIdx := 6 + 2*n
+	acceptIdx := 7 + 2*n
+
+	filter := make([]syscall.SockFilter, 0, acceptIdx+1)
+	filter = append(filter,
+		syscall.SockFilter{Code: 0x28, K: 12},                            // ldh [12] EtherType
+		syscall.SockFilter{Code: 0x15, Jf: uint8(dropIdx - 2), K: 0x0800}, // IPv4
+		syscall.SockFilter{Code: 0x30, K: 23},                            // ldb [23] protocol
+		syscall.SockFilter{Code: 0x15, Jf: uint8(dropIdx - 4), K: 6},     // TCP
+		syscall.SockFilter{Code: 0x20, K: 26},                            // ldw [26] src IPv4
+	)
+	for _, h := range hosts {
+		idx := len(filter)
+		filter = append(filter, syscall.SockFilter{Code: 0x15, Jt: uint8(acceptIdx - idx - 1), K: h})
+	}
+	filter = append(filter, syscall.SockFilter{Code: 0x20, K: 30}) // ldw [30] dst IPv4
+	for _, h := range hosts {
+		idx := len(filter)
+		filter = append(filter, syscall.SockFilter{Code: 0x15, Jt: uint8(acceptIdx - idx - 1), K: h})
+	}
+	filter = append(filter,
+		syscall.SockFilter{Code: 0x06, K: 0},              // drop
+		syscall.SockFilter{Code: 0x06, K: passiveSnapLen}, // accept (headers only)
+	)
+	return filter, nil
+}
+
+func attachPassiveHostFilter(fd int, connectIPs []string) error {
+	filter, err := buildPassiveHostFilter(connectIPs)
+	if err != nil {
+		return err
 	}
 	return syscall.AttachLsf(fd, filter)
 }
@@ -270,24 +304,24 @@ func (f *passiveFakeTcpInjector) captureLinkHeader(frame []byte) {
 	f.linkHdrMu.Unlock()
 }
 
-func (f *passiveFakeTcpInjector) lookupConnQuad(srcIP string, srcPort uint16, dstIP string, dstPort uint16) (conn *FakeInjectiveConnection, outbound bool, ok bool) {
-	idOut := connection.ConnID{SrcIP: srcIP, SrcPort: srcPort, DstIP: dstIP, DstPort: dstPort}
+func (f *passiveFakeTcpInjector) lookupConnQuad(srcKey [4]byte, srcPort uint16, dstKey [4]byte, dstPort uint16) (conn *FakeInjectiveConnection, outbound bool, ok bool) {
+	idOut := connection.ConnID{SrcIP: srcKey, SrcPort: srcPort, DstIP: dstKey, DstPort: dstPort}
 	if v, ok := f.Connections.Load(idOut); ok {
 		return v.(*FakeInjectiveConnection), true, true
 	}
-	idIn := connection.ConnID{SrcIP: dstIP, SrcPort: dstPort, DstIP: srcIP, DstPort: srcPort}
+	idIn := connection.ConnID{SrcIP: dstKey, SrcPort: dstPort, DstIP: srcKey, DstPort: srcPort}
 	if v, ok := f.Connections.Load(idIn); ok {
 		return v.(*FakeInjectiveConnection), false, true
 	}
 	if v, ok := f.byLocalPort.Load(srcPort); ok {
 		c := v.(*FakeInjectiveConnection)
-		if ipv4Equal(dstIP, c.DstIP) && dstPort == c.DstPort {
+		if dstKey == c.DstIPKey && dstPort == c.DstPort {
 			return c, true, true
 		}
 	}
 	if v, ok := f.byLocalPort.Load(dstPort); ok {
 		c := v.(*FakeInjectiveConnection)
-		if ipv4Equal(srcIP, c.DstIP) && srcPort == c.DstPort {
+		if srcKey == c.DstIPKey && srcPort == c.DstPort {
 			return c, false, true
 		}
 	}
@@ -331,6 +365,7 @@ func (f *passiveFakeTcpInjector) onInboundPacket(raw []byte, conn *FakeInjective
 			return
 		}
 		conn.SynAckSeq = int64(seqNum)
+		conn.SynAckTTL = packet.IPv4TTL(raw)
 		return
 	}
 
@@ -428,11 +463,12 @@ func (f *passiveFakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInje
 	if segPerInject < 1 {
 		segPerInject = 1
 	}
+	var identCounter uint16
 	for i := 0; i < repeat; i++ {
 		if !conn.IsMonitoring() {
 			return
 		}
-		if err := injectWrongSeqClientHello(f.nicMTU, rawCopy, conn, conn.IsMonitoring, f.sendRawPacket); err != nil {
+		if err := injectWrongSeqClientHello(f.nicMTU, rawCopy, conn, &identCounter, conn.IsMonitoring, f.sendRawPacket); err != nil {
 			if err == errInjectionCanceled {
 				return
 			}
@@ -443,7 +479,7 @@ func (f *passiveFakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInje
 			return
 		}
 		log.Printf("injector: fake ClientHello sent (%d/%d, %d bytes, %d segment(s))", i+1, repeat, total, segPerInject)
-		if i+1 < repeat && conn.FakeDelay > 0 && !sleepWhileContinue(conn.FakeDelay, conn.IsMonitoring) {
+		if i+1 < repeat && conn.FakeDelay > 0 && !sleepWhileContinue(jitterDuration(conn.FakeDelay), conn.IsMonitoring) {
 			return
 		}
 	}
@@ -468,15 +504,21 @@ func (f *passiveFakeTcpInjector) sendRawPacket(rawIP []byte) error {
 	if len(hdr) < ethernetHeaderLen {
 		return fmt.Errorf("no observed Ethernet header yet for injection")
 	}
-	frame := make([]byte, ethernetHeaderLen+len(rawIP))
-	copy(frame, hdr)
-	copy(frame[ethernetHeaderLen:], rawIP)
 
 	var addr [8]byte
 	copy(addr[:], hdr[:6])
+	need := ethernetHeaderLen + len(rawIP)
+
 	f.sendMu.Lock()
 	defer f.sendMu.Unlock()
-	return unix.Sendto(f.fd, frame, 0, &unix.SockaddrLinklayer{
+	if cap(f.sendBuf) < need {
+		f.sendBuf = make([]byte, need)
+	} else {
+		f.sendBuf = f.sendBuf[:need]
+	}
+	copy(f.sendBuf, hdr)
+	copy(f.sendBuf[ethernetHeaderLen:], rawIP)
+	return unix.Sendto(f.fd, f.sendBuf, 0, &unix.SockaddrLinklayer{
 		Protocol: htons(unix.ETH_P_IP),
 		Ifindex:  f.ifindex,
 		Halen:    6,

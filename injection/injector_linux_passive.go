@@ -76,12 +76,14 @@ func newPassiveFakeTcpInjector(interfaceIP string, connectIPv4s []string, connec
 		return cleanup(fmt.Errorf("passive Linux injector supports Ethernet-like interfaces only; %s has hardware address length %d", iface.Name, len(iface.HardwareAddr)))
 	}
 
-	if rcv := netlinkRecvBufFromSysctl(); rcv > 0 {
-		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, rcv)
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, desiredNetlinkRcvBuf); err != nil {
+		if rcv := netlinkRecvBufFromSysctl(); rcv > 0 {
+			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, rcv)
+		}
 	}
 	tv := unix.NsecToTimeval((100 * time.Millisecond).Nanoseconds())
 	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv)
-	if err := attachPassiveHostFilter(fd, ips); err != nil {
+	if err := attachPassiveHostFilter(fd, ips, connectPort); err != nil {
 		log.Printf("passive: filter not installed (%v); filtering in userspace", err)
 	}
 
@@ -238,7 +240,7 @@ func (f *passiveFakeTcpInjector) onFrame(frame []byte) {
 	}
 }
 
-func buildPassiveHostFilter(connectIPs []string) ([]syscall.SockFilter, error) {
+func buildPassiveHostFilter(connectIPs []string, connectPort uint16) ([]syscall.SockFilter, error) {
 	hosts := make([]uint32, 0, len(connectIPs))
 	for _, s := range connectIPs {
 		ip := net.ParseIP(s).To4()
@@ -255,17 +257,38 @@ func buildPassiveHostFilter(connectIPs []string) ([]syscall.SockFilter, error) {
 	}
 
 	n := len(hosts)
-	dropIdx := 6 + 2*n
-	acceptIdx := 7 + 2*n
+	portInsns := 0
+	if connectPort > 0 {
+		portInsns = 5
+	}
+	// Layout:
+	//   [0..5]  EtherType==IPv4, proto==TCP, IPv4 total_len<=128 (drops bulk data in kernel)
+	//   [6..10] optional TCP sport==connectPort || dport==connectPort
+	//   [...]   src IP in hosts || dst IP in hosts
+	//   drop, accept
+	dropIdx := 6 + portInsns + 2 + 2*n
+	acceptIdx := dropIdx + 1
 
 	filter := make([]syscall.SockFilter, 0, acceptIdx+1)
 	filter = append(filter,
-		syscall.SockFilter{Code: 0x28, K: 12},                            // ldh [12] EtherType
+		syscall.SockFilter{Code: 0x28, K: 12},                             // ldh [12] EtherType
 		syscall.SockFilter{Code: 0x15, Jf: uint8(dropIdx - 2), K: 0x0800}, // IPv4
-		syscall.SockFilter{Code: 0x30, K: 23},                            // ldb [23] protocol
-		syscall.SockFilter{Code: 0x15, Jf: uint8(dropIdx - 4), K: 6},     // TCP
-		syscall.SockFilter{Code: 0x20, K: 26},                            // ldw [26] src IPv4
+		syscall.SockFilter{Code: 0x30, K: 23},                             // ldb [23] protocol
+		syscall.SockFilter{Code: 0x15, Jf: uint8(dropIdx - 4), K: 6},      // TCP
+		syscall.SockFilter{Code: 0x28, K: 16},                             // ldh [16] IPv4 total length
+		syscall.SockFilter{Code: 0x25, Jt: uint8(dropIdx - 6), K: 128},    // drop bulk data (>128B)
 	)
+	if connectPort > 0 {
+		p := uint32(connectPort)
+		filter = append(filter,
+			syscall.SockFilter{Code: 0xb1, K: 14},                         // ldx 4*([14]&0xf) IPv4 header len
+			syscall.SockFilter{Code: 0x48, K: 14},                         // ldh [x+14] TCP src port
+			syscall.SockFilter{Code: 0x15, Jt: 2, K: p},                   // sport == connectPort -> check IPs
+			syscall.SockFilter{Code: 0x48, K: 16},                         // ldh [x+16] TCP dst port
+			syscall.SockFilter{Code: 0x15, Jf: uint8(dropIdx - 11), K: p}, // dport != connectPort -> drop
+		)
+	}
+	filter = append(filter, syscall.SockFilter{Code: 0x20, K: 26}) // ldw [26] src IPv4
 	for _, h := range hosts {
 		idx := len(filter)
 		filter = append(filter, syscall.SockFilter{Code: 0x15, Jt: uint8(acceptIdx - idx - 1), K: h})
@@ -282,8 +305,8 @@ func buildPassiveHostFilter(connectIPs []string) ([]syscall.SockFilter, error) {
 	return filter, nil
 }
 
-func attachPassiveHostFilter(fd int, connectIPs []string) error {
-	filter, err := buildPassiveHostFilter(connectIPs)
+func attachPassiveHostFilter(fd int, connectIPs []string, connectPort uint16) error {
+	filter, err := buildPassiveHostFilter(connectIPs, connectPort)
 	if err != nil {
 		return err
 	}
@@ -483,18 +506,7 @@ func (f *passiveFakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInje
 			return
 		}
 	}
-	conn.FakeSent.Store(true)
-	if conn.PostFakeAckObserved.Load() {
-		conn.Mu.Lock()
-		if conn.Monitor {
-			conn.Monitor = false
-			select {
-			case conn.T2aChan <- "fake_data_ack_recv":
-			default:
-			}
-		}
-		conn.Mu.Unlock()
-	}
+	conn.MarkFakeSent()
 }
 
 func (f *passiveFakeTcpInjector) sendRawPacket(rawIP []byte) error {

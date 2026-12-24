@@ -392,18 +392,7 @@ func (f *FakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInjectiveCo
 			return
 		}
 	}
-	conn.FakeSent.Store(true)
-	if conn.PostFakeAckObserved.Load() {
-		conn.Mu.Lock()
-		if conn.Monitor {
-			conn.Monitor = false
-			select {
-			case conn.T2aChan <- "fake_data_ack_recv":
-			default:
-			}
-		}
-		conn.Mu.Unlock()
-	}
+	conn.MarkFakeSent()
 }
 
 // sendRawPacket writes a crafted IP packet to the wire as a link-layer frame, reusing the

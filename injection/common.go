@@ -91,3 +91,28 @@ func (conn *FakeInjectiveConnection) IsMonitoring() bool {
 	defer conn.Mu.Unlock()
 	return conn.Monitor
 }
+
+// ExpectsNoServerAck reports whether decoy invalidation options prevent the
+// destination server from receiving or ACKing the fake ClientHello.
+func (conn *FakeInjectiveConnection) ExpectsNoServerAck() bool {
+	return conn.FakeTTL > 0 || conn.FakeAutoTTL > 0 || conn.FakeBadChecksum || conn.FakeBadTS
+}
+
+// MarkFakeSent records completion of fake injection under conn.Mu to avoid
+// lost wakeups with inbound ACK handling, and immediately unblocks the proxy
+// when the server is not expected to ACK the decoy or already did.
+func (conn *FakeInjectiveConnection) MarkFakeSent() {
+	conn.Mu.Lock()
+	defer conn.Mu.Unlock()
+	conn.FakeSent.Store(true)
+	if !conn.Monitor {
+		return
+	}
+	if conn.ExpectsNoServerAck() || conn.PostFakeAckObserved.Load() {
+		conn.Monitor = false
+		select {
+		case conn.T2aChan <- "fake_data_ack_recv":
+		default:
+		}
+	}
+}

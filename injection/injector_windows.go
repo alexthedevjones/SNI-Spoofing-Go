@@ -196,18 +196,7 @@ func (f *FakeTcpInjector) runFakeInjection(rawCopy []byte, addr *godivert.Addres
 		}
 	}
 
-	conn.FakeSent.Store(true)
-	if conn.PostFakeAckObserved.Load() {
-		conn.Mu.Lock()
-		defer conn.Mu.Unlock()
-		if conn.Monitor {
-			conn.Monitor = false
-			select {
-			case conn.T2aChan <- "fake_data_ack_recv":
-			default:
-			}
-		}
-	}
+	conn.MarkFakeSent()
 }
 
 func (f *FakeTcpInjector) onUnexpectedPacket(raw []byte, addr *godivert.Address, conn *FakeInjectiveConnection, info string) {

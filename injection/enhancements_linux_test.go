@@ -4,6 +4,7 @@ package injection
 
 import (
 	"encoding/binary"
+	"syscall"
 	"testing"
 	"time"
 
@@ -28,8 +29,61 @@ func TestRouteTableValidation(t *testing.T) {
 	}
 }
 
+func evalClassicBPF(prog []syscall.SockFilter, pkt []byte) uint32 {
+	var a, x uint32
+	for pc := 0; pc < len(prog); {
+		ins := prog[pc]
+		switch ins.Code {
+		case 0x28: // ldh [k]
+			a = uint32(binary.BigEndian.Uint16(pkt[ins.K : ins.K+2]))
+		case 0x30: // ldb [k]
+			a = uint32(pkt[ins.K])
+		case 0x20: // ldw [k]
+			a = binary.BigEndian.Uint32(pkt[ins.K : ins.K+4])
+		case 0xb1: // ldx 4*([k]&0xf)
+			x = uint32(pkt[ins.K]&0x0f) * 4
+		case 0x48: // ldh [x+k]
+			off := x + ins.K
+			a = uint32(binary.BigEndian.Uint16(pkt[off : off+2]))
+		case 0x15: // jeq
+			if a == ins.K {
+				pc += 1 + int(ins.Jt)
+			} else {
+				pc += 1 + int(ins.Jf)
+			}
+			continue
+		case 0x25: // jgt
+			if a > ins.K {
+				pc += 1 + int(ins.Jt)
+			} else {
+				pc += 1 + int(ins.Jf)
+			}
+			continue
+		case 0x06: // ret k
+			return ins.K
+		default:
+			panic("unexpected BPF opcode")
+		}
+		pc++
+	}
+	return 0
+}
+
+func makeEthIPv4TCPFrame(ihl int, totalLen uint16, srcIP, dstIP [4]byte, srcPort, dstPort uint16) []byte {
+	f := make([]byte, ethernetHeaderLen+ihl+20)
+	f[12], f[13] = 0x08, 0x00
+	f[14] = byte(0x40 | (ihl / 4))
+	binary.BigEndian.PutUint16(f[16:18], totalLen)
+	f[23] = 6
+	copy(f[26:30], srcIP[:])
+	copy(f[30:34], dstIP[:])
+	binary.BigEndian.PutUint16(f[14+ihl:16+ihl], srcPort)
+	binary.BigEndian.PutUint16(f[16+ihl:18+ihl], dstPort)
+	return f
+}
+
 func TestBuildPassiveHostFilterMultiIP(t *testing.T) {
-	filter, err := buildPassiveHostFilter([]string{"1.1.1.1", "1.0.0.1"})
+	filter, err := buildPassiveHostFilter([]string{"1.1.1.1", "1.0.0.1"}, 443)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,8 +91,69 @@ func TestBuildPassiveHostFilterMultiIP(t *testing.T) {
 	if last.Code != 0x06 || last.K != passiveSnapLen {
 		t.Fatalf("accept instruction = %+v, want Ret %d", last, passiveSnapLen)
 	}
-	if _, err := buildPassiveHostFilter([]string{"not-an-ip"}); err == nil {
+	if _, err := buildPassiveHostFilter([]string{"not-an-ip"}, 443); err == nil {
 		t.Fatal("expected error for non-IPv4 host")
+	}
+
+	client := [4]byte{10, 0, 0, 2}
+	h1 := [4]byte{1, 1, 1, 1}
+	h2 := [4]byte{1, 0, 0, 1}
+	other := [4]byte{8, 8, 8, 8}
+
+	cases := []struct {
+		name string
+		frm  []byte
+		want uint32
+	}{
+		{"outbound SYN", makeEthIPv4TCPFrame(20, 60, client, h1, 50000, 443), passiveSnapLen},
+		{"inbound SYN-ACK second IP", makeEthIPv4TCPFrame(20, 60, h2, client, 443, 50000), passiveSnapLen},
+		{"IPv4 options IHL=24", makeEthIPv4TCPFrame(24, 64, client, h1, 50000, 443), passiveSnapLen},
+		{"bulk TLS data dropped", makeEthIPv4TCPFrame(20, 1500, h1, client, 443, 50000), 0},
+		{"wrong port dropped", makeEthIPv4TCPFrame(20, 60, client, h1, 50000, 80), 0},
+		{"wrong IP dropped", makeEthIPv4TCPFrame(20, 60, client, other, 50000, 443), 0},
+	}
+	for _, tc := range cases {
+		if got := evalClassicBPF(filter, tc.frm); got != tc.want {
+			t.Fatalf("%s: BPF returned %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestMarkFakeSentDecoyAndAckSemantics(t *testing.T) {
+	// Plain wrong-seq waits for inbound server ACK.
+	plain := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, []byte("x"), "wrong_seq", nil, 1, 0, 0)
+	plain.MarkFakeSent()
+	if !plain.FakeSent.Load() || !plain.IsMonitoring() {
+		t.Fatal("plain wrong-seq should remain monitoring until server ACK")
+	}
+	select {
+	case msg := <-plain.T2aChan:
+		t.Fatalf("unexpected signal %q for plain wrong-seq", msg)
+	default:
+	}
+
+	// Decoy invalidation (e.g. fake-auto-ttl, fake-bad-ts) unblocks immediately without waiting for server ACK.
+	for _, mutate := range []func(*FakeInjectiveConnection){
+		func(c *FakeInjectiveConnection) { c.FakeAutoTTL = 2 },
+		func(c *FakeInjectiveConnection) { c.FakeTTL = 5 },
+		func(c *FakeInjectiveConnection) { c.FakeBadChecksum = true },
+		func(c *FakeInjectiveConnection) { c.FakeBadTS = true },
+		func(c *FakeInjectiveConnection) { c.PostFakeAckObserved.Store(true) },
+	} {
+		c := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, []byte("x"), "wrong_seq", nil, 1, 0, 0)
+		mutate(c)
+		c.MarkFakeSent()
+		if c.IsMonitoring() {
+			t.Fatal("expected Monitor=false after MarkFakeSent")
+		}
+		select {
+		case msg := <-c.T2aChan:
+			if msg != "fake_data_ack_recv" {
+				t.Fatalf("got %q, want fake_data_ack_recv", msg)
+			}
+		default:
+			t.Fatal("expected immediate fake_data_ack_recv signal")
+		}
 	}
 }
 

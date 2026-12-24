@@ -90,15 +90,15 @@ func TestSplitTLSRecordAndRandomSNI(t *testing.T) {
 		t.Fatalf("legacy record version = %02x%02x, want 0301", rec[1], rec[2])
 	}
 
-	// TLS record-layer split
+	// TLS record-layer split: 3 well-sized records, no 1-byte records.
 	recs, ok := SplitTLSRecord(rec, 3, true)
-	if !ok || len(recs) < 3 {
-		t.Fatalf("SplitTLSRecord returned ok=%v len=%d", ok, len(recs))
+	if !ok || len(recs) != 3 {
+		t.Fatalf("SplitTLSRecord returned ok=%v len=%d, want 3", ok, len(recs))
 	}
 	var reassembledBody []byte
 	for i, r := range recs {
-		if len(r) < 6 || r[0] != 22 || r[1] != rec[1] || r[2] != rec[2] {
-			t.Fatalf("record %d invalid header: %x", i, r[:min(len(r), 5)])
+		if len(r) < 7 || r[0] != 22 || r[1] != rec[1] || r[2] != rec[2] {
+			t.Fatalf("record %d invalid header or 1-byte body: len=%d hdr=%x", i, len(r), r[:min(len(r), 5)])
 		}
 		n := int(binary.BigEndian.Uint16(r[3:5]))
 		if n != len(r)-5 {

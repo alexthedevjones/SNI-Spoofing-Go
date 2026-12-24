@@ -136,7 +136,8 @@ func SplitClientHelloRecord(record []byte, sniChunkBytes int) [][]byte {
 }
 
 // SplitClientHelloRecordRandom splits the ClientHello at the SNI hostname using
-// randomized chunk sizes in [1, maxSNIChunkBytes] when maxSNIChunkBytes > 1.
+// randomized chunk sizes in [max(2, maxSNIChunkBytes/2), maxSNIChunkBytes] when
+// maxSNIChunkBytes > 2, avoiding 1-byte TCP tinygrams.
 func SplitClientHelloRecordRandom(record []byte, maxSNIChunkBytes int) [][]byte {
 	return splitClientHelloRecord(record, maxSNIChunkBytes, true)
 }
@@ -161,8 +162,9 @@ func splitClientHelloRecord(record []byte, sniChunkBytes int, randomize bool) []
 	} else {
 		for i := s; i < e; {
 			step := sniChunkBytes
-			if randomize && sniChunkBytes > 1 {
-				step = 1 + rand.IntN(sniChunkBytes)
+			if randomize && sniChunkBytes > 2 {
+				minStep := max(2, sniChunkBytes/2)
+				step = minStep + rand.IntN(sniChunkBytes-minStep+1)
 			}
 			j := i + step
 			if j > e {
@@ -181,9 +183,11 @@ func splitClientHelloRecord(record []byte, sniChunkBytes int, randomize bool) []
 	return out
 }
 
-// SplitTLSRecord splits a single TLS handshake record (ContentType=22) into multiple
-// valid TLS handshake records at the SNI hostname boundary, so DPI that reassembles TCP
-// segments but only inspects the first TLS record cannot see the full SNI.
+// SplitTLSRecord splits a single TLS handshake record (ContentType=22) into 3
+// valid TLS handshake records across the SNI hostname (prefix before SNI,
+// first half of SNI, and remainder), so DPI that only inspects the first TLS
+// record cannot see the SNI while avoiding 1-byte TLS record floods that strict
+// TLS servers reject or throttle.
 func SplitTLSRecord(record []byte, sniChunkBytes int, randomize bool) ([][]byte, bool) {
 	if len(record) < 6 || record[0] != 22 {
 		return [][]byte{record}, false
@@ -195,9 +199,6 @@ func SplitTLSRecord(record []byte, sniChunkBytes int, randomize bool) ([][]byte,
 	s, e, ok := sniValueRange(record)
 	if !ok || e <= s || s < 5 || e > len(record) {
 		return [][]byte{record}, false
-	}
-	if sniChunkBytes <= 0 {
-		sniChunkBytes = DefaultSNIChunkBytes
 	}
 
 	verHi, verLo := record[1], record[2]
@@ -211,25 +212,24 @@ func SplitTLSRecord(record []byte, sniChunkBytes int, randomize bool) ([][]byte,
 		return rec
 	}
 
-	// Choose split boundaries inside the handshake body (offsets relative to record, >= 5).
+	sniLen := e - s
+	mid := s + sniLen/2
+	if sniLen >= 4 {
+		lo, hi := s+2, e-2
+		if randomize && hi > lo {
+			mid = lo + rand.IntN(hi-lo+1)
+		}
+	}
+
 	var out [][]byte
 	if s > 5 {
 		out = append(out, wrapRecord(record[5:s]))
 	}
-	for i := s; i < e; {
-		step := sniChunkBytes
-		if randomize && sniChunkBytes > 1 {
-			step = 1 + rand.IntN(sniChunkBytes)
-		}
-		j := i + step
-		if j > e {
-			j = e
-		}
-		out = append(out, wrapRecord(record[i:j]))
-		i = j
-	}
-	if e < len(record) {
-		out = append(out, wrapRecord(record[e:]))
+	if mid > s && mid < e {
+		out = append(out, wrapRecord(record[s:mid]))
+		out = append(out, wrapRecord(record[mid:]))
+	} else {
+		out = append(out, wrapRecord(record[s:]))
 	}
 	if len(out) < 2 {
 		return [][]byte{record}, false

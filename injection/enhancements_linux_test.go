@@ -132,12 +132,19 @@ func TestMarkFakeSentDecoyAndAckSemantics(t *testing.T) {
 	default:
 	}
 
-	// Decoy invalidation (e.g. fake-auto-ttl, fake-bad-ts) unblocks immediately without waiting for server ACK.
+	// FakeBadTS triggers RFC 7323 PAWS which still elicits a server duplicate ACK.
+	badTS := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, []byte("x"), "wrong_seq", nil, 1, 0, 0)
+	badTS.FakeBadTS = true
+	badTS.MarkFakeSent()
+	if !badTS.IsMonitoring() {
+		t.Fatal("FakeBadTS alone should wait for server PAWS duplicate ACK")
+	}
+
+	// Decoy invalidation that drops packets before the server (TTL, bad checksum) unblocks immediately.
 	for _, mutate := range []func(*FakeInjectiveConnection){
 		func(c *FakeInjectiveConnection) { c.FakeAutoTTL = 2 },
 		func(c *FakeInjectiveConnection) { c.FakeTTL = 5 },
 		func(c *FakeInjectiveConnection) { c.FakeBadChecksum = true },
-		func(c *FakeInjectiveConnection) { c.FakeBadTS = true },
 		func(c *FakeInjectiveConnection) { c.PostFakeAckObserved.Store(true) },
 	} {
 		c := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, []byte("x"), "wrong_seq", nil, 1, 0, 0)

@@ -94,8 +94,9 @@ func (conn *FakeInjectiveConnection) IsMonitoring() bool {
 
 // ExpectsNoServerAck reports whether decoy invalidation options prevent the
 // destination server from receiving or ACKing the fake ClientHello.
+// FakeBadTS is excluded because RFC 7323 PAWS still elicits a duplicate ACK.
 func (conn *FakeInjectiveConnection) ExpectsNoServerAck() bool {
-	return conn.FakeTTL > 0 || conn.FakeAutoTTL > 0 || conn.FakeBadChecksum || conn.FakeBadTS
+	return conn.FakeTTL > 0 || conn.FakeAutoTTL > 0 || conn.FakeBadChecksum
 }
 
 // MarkFakeSent records completion of fake injection under conn.Mu to avoid

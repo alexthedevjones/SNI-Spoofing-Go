@@ -28,9 +28,11 @@ Platform-specific notes (CLI only):
 ### Listen / Connect
 
 - `-listen` sets the local proxy address, e.g. `127.0.0.1:40443`.
-- `-connect` sets the upstream server IP and port, e.g. `104.19.229.21:443`.
+- `-connect` sets the upstream server hostname, `IPv4:port`, or a comma-separated list of IPv4s sharing one port, e.g. `104.19.229.21,104.27.195.12:443`.
+- `-connect-file` loads an ordered IPv4 list from a file (one IP or `ip:port` per line, `#` comments allowed, capped at 20 IPs) as an alternative to `-connect`.
+- `-connect-port` sets the default upstream port (default `443`) for bare IPs in `-connect-file`.
 
-If `-connect` is a hostname, the tool resolves it automatically. If it is an IP address, then `-fake-sni` must be provided.
+If `-connect` is a hostname, the tool resolves it automatically. If `-connect` uses IPv4 addresses or `-connect-file` is used, `-fake-sni` must be provided.
 
 ### Fake SNI and TLS fingerprint
 
@@ -82,7 +84,9 @@ wrong-seq-offset = 0
 |------|---------|-------------|
 | `-config` | `./config.ini` if available | Load INI config file |
 | `-listen` | none | Local address to accept client connections |
-| `-connect` | none | Upstream IP:port to connect through |
+| `-connect` | none | Upstream hostname, `IPv4:port`, or comma-separated IPv4 list (`ip1,ip2:443`) |
+| `-connect-file` | none | Path to IPv4 list file (one IP or `ip:port` per line; mutually exclusive with `-connect`) |
+| `-connect-port` | `443` | Default upstream port for bare IPs in `-connect-file` |
 | `-fake-sni` | hostname from `-connect` | Decoy SNI in the fake ClientHello (comma-separated list supported) |
 | `-injector` | `active` (`passive` on macOS) | Injector backend |
 | `-fake-repeat` | `1` | Number of fake ClientHello packets |
@@ -98,7 +102,34 @@ wrong-seq-offset = 0
 | `-split-tls-record` | `false` | Split the real ClientHello into multiple TLS records across SNI |
 | `-fragment-delay` | `20ms` | Delay between fragmented writes |
 | `-sni-chunk` | `3` | Max SNI bytes per fragment write (`0` = whole hostname) |
+| `-auto-switch` | `false` | Enable active periodic health probes and spoof-verified IP switching across multi-IP pools |
+| `-switch-probe-sni` | first `-fake-sni` | Single target hostname used by `-auto-switch` probes to verify real DPI bypass |
+| `-switch-probe-interval` | `60s` | Interval between active IP health probes |
+| `-switch-max-latency` | `2s` | Max healthy probe latency before testing standby IPs |
 | `-test` | disabled | Run built-in method test matrix |
+
+## Multi-IP Failover and Auto-Switch
+
+When you supply multiple IPv4s via comma-separated `-connect` or `-connect-file` (up to 20 IPs, all registered into the OS packet injector once at startup), the proxy stays pinned to IP #1 instead of splitting connections across IPs:
+
+- **Automatic sticky passive failover:** Enabled automatically for explicit multi-IP pools with zero background traffic. After 3 consecutive handshake failures (`dial`, `ACK timeout`, or `unexpected_close`) on the active IP, the proxy puts that IP into exponential backoff (`2m`, `5m`, `15m`) and rotates to the next healthy IP.
+- **Opt-in active spoof-verified switching (`-auto-switch`):** Runs a lightweight TLS + HTTP probe through the live injector and fragmentation path every `-switch-probe-interval` (default `60s`). If the active IP fails 2 probes in a row, exceeds `-switch-max-latency` (default `2s`), or hits 3 live handshake failures, the proxy tests standby IPs in order using `-switch-probe-sni` and only promotes an IP that passes real DPI-bypass verification. Existing connections finish on the old IP while new connections use the promoted IP.
+
+Example `config.ini` with `-connect-file` and `-auto-switch`:
+
+```ini
+listen = 127.0.0.1:40443
+connect-file = ips.txt
+connect-port = 443
+fake-sni = hcaptcha.com
+
+auto-switch = true
+switch-probe-sni = your.domain.com
+switch-probe-interval = 60s
+switch-max-latency = 2s
+```
+
+Set `switch-probe-sni` to a single real target domain (for example, your Cloudflare-proxied domain) rather than your allowed `fake-sni` so pre-switch probes verify actual DPI bypass.
 
 ## Injector Modes
 

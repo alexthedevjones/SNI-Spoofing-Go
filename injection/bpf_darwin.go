@@ -99,7 +99,7 @@ func setBPFFilter(fd, linkLen int, connectIPs []string) error {
 		var h [4]byte
 		copy(h[:], ip)
 		hosts = append(hosts, h)
-		if len(hosts) == 16 {
+		if len(hosts) == 20 {
 			break
 		}
 	}

@@ -10,24 +10,30 @@ import (
 )
 
 type FileOptions struct {
-	Listen          string
-	Connect         string
-	FakeSNI         string
-	FakeRepeat      int
-	FakeDelay       time.Duration
-	AckTimeout      time.Duration
-	Injector        string
-	UTLS            string
-	EnableFragment  bool
-	SplitTLSRecord  bool
-	FragmentDelay   time.Duration
-	SNIChunk        int
-	FakeTTL         int
-	FakeAutoTTL     int
-	FakeBadChecksum bool
-	FakeBadTS       bool
-	WrongSeqOffset  uint32
-	seen            map[string]bool
+	Listen              string
+	Connect             string
+	ConnectFile         string
+	ConnectPort         int
+	FakeSNI             string
+	FakeRepeat          int
+	FakeDelay           time.Duration
+	AckTimeout          time.Duration
+	Injector            string
+	UTLS                string
+	EnableFragment      bool
+	SplitTLSRecord      bool
+	FragmentDelay       time.Duration
+	SNIChunk            int
+	FakeTTL             int
+	FakeAutoTTL         int
+	FakeBadChecksum     bool
+	FakeBadTS           bool
+	WrongSeqOffset      uint32
+	AutoSwitch          bool
+	SwitchProbeSNI      string
+	SwitchProbeInterval time.Duration
+	SwitchMaxLatency    time.Duration
+	seen                map[string]bool
 }
 
 func (o FileOptions) Has(key string) bool {
@@ -46,7 +52,11 @@ func LoadFileOptions(path string) (FileOptions, error) {
 	lineNo := 0
 	for sc.Scan() {
 		lineNo++
-		line := strings.TrimSpace(sc.Text())
+		rawLine := sc.Text()
+		if lineNo == 1 {
+			rawLine = strings.TrimPrefix(rawLine, "\uFEFF")
+		}
+		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
 		}
@@ -95,6 +105,14 @@ func setFileOption(opts *FileOptions, key, val string) error {
 		opts.Listen = val
 	case "connect":
 		opts.Connect = val
+	case "connect-file":
+		opts.ConnectFile = val
+	case "connect-port":
+		n, err := strconv.Atoi(val)
+		if err != nil {
+			return fmt.Errorf("connect-port: %w", err)
+		}
+		opts.ConnectPort = n
 	case "fake-sni":
 		opts.FakeSNI = val
 	case "fake-repeat":
@@ -173,6 +191,26 @@ func setFileOption(opts *FileOptions, key, val string) error {
 			return fmt.Errorf("wrong-seq-offset: %w", err)
 		}
 		opts.WrongSeqOffset = uint32(n)
+	case "auto-switch":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return fmt.Errorf("auto-switch: %w", err)
+		}
+		opts.AutoSwitch = b
+	case "switch-probe-sni":
+		opts.SwitchProbeSNI = val
+	case "switch-probe-interval":
+		d, err := time.ParseDuration(val)
+		if err != nil {
+			return fmt.Errorf("switch-probe-interval: %w", err)
+		}
+		opts.SwitchProbeInterval = d
+	case "switch-max-latency":
+		d, err := time.ParseDuration(val)
+		if err != nil {
+			return fmt.Errorf("switch-max-latency: %w", err)
+		}
+		opts.SwitchMaxLatency = d
 	default:
 		return fmt.Errorf("unknown key %q", key)
 	}

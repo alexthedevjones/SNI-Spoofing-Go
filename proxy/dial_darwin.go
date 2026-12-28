@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"syscall"
@@ -15,6 +16,7 @@ import (
 // the flow with the BPF injector before the handshake so the SYN/SYN-ACK/ACK are observed.
 // Mirrors dial_linux.go; macOS needs no SO_MARK (the BPF tap is passive, not a routed queue).
 func dialOutgoing(
+	ctx context.Context,
 	interfaceIPv4, connectIP string, connectPort int,
 	fakeData []byte, bypassMethod string,
 	incomingSock net.Conn,
@@ -70,7 +72,7 @@ func dialOutgoing(
 		},
 	}
 
-	outgoingSock, err = dialer.Dial("tcp4", targetAddr)
+	outgoingSock, err = dialer.DialContext(ctx, "tcp4", targetAddr)
 	if err != nil {
 		if registered && conn != nil {
 			conn.Mu.Lock()

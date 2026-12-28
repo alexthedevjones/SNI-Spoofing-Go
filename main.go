@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -38,31 +39,39 @@ func usage() {
 	w := os.Stderr
 	fmt.Fprintf(w, "SNI-Spoofing — fake TLS ClientHello (SNI) injection proxy. IPv4 only; run as Administrator / root.\n\n")
 	fmt.Fprintf(w, "Usage:\n")
-	fmt.Fprintf(w, "  %s -listen <addr> -connect <addr> [options]\n\n", exe)
-	fmt.Fprintf(w, "Required:\n")
-	fmt.Fprintf(w, "  -listen <host:port>   listen address (host optional, e.g. :8080)\n")
-	fmt.Fprintf(w, "  -connect <host:port>  upstream; hostname (SNI from host) or IPv4 (needs -fake-sni)\n\n")
+	fmt.Fprintf(w, "  %s -listen <addr> -connect <addr> [options]\n", exe)
+	fmt.Fprintf(w, "  %s -listen <addr> -connect-file <path> -fake-sni <host> [options]\n\n", exe)
+	fmt.Fprintf(w, "Required (-connect and -connect-file are mutually exclusive):\n")
+	fmt.Fprintf(w, "  -listen <host:port>        listen address (host optional, e.g. :8080)\n")
+	fmt.Fprintf(w, "  -connect <host:port>       upstream hostname, IPv4:port, or comma-separated IPv4 list (e.g. ip1,ip2:443)\n")
+	fmt.Fprintf(w, "  -connect-file <path>       IPv4 list file (one IP or ip:port per line; alternative to -connect)\n\n")
 	fmt.Fprintf(w, "Optional:\n")
-	fmt.Fprintf(w, "  -config <path>        INI config file (default: ./config.ini if it exists)\n")
-	fmt.Fprintf(w, "  -test                 run e2e method test matrix for the selected -connect/-fake-sni pair, then exit\n")
-	fmt.Fprintf(w, "  -fake-sni <hostname>  SNI in the injected ClientHello (comma-separated list supported; overrides -connect hostname)\n")
-	fmt.Fprintf(w, "  -fake-repeat <n>      fake ClientHello injections before real traffic (default 1)\n")
-	fmt.Fprintf(w, "  -fake-delay           delay after fake injection (default 2ms)\n")
-	fmt.Fprintf(w, "  -fake-ttl <n>         fixed IPv4 TTL for fake packets (0 = OS default)\n")
-	fmt.Fprintf(w, "  -fake-auto-ttl <n>    set fake packet TTL to inferred hop count minus n (0 = off)\n")
-	fmt.Fprintf(w, "  -fake-bad-checksum    corrupt TCP checksum on fake packets\n")
-	fmt.Fprintf(w, "  -fake-bad-ts          corrupt TCP timestamp option on fake packets\n")
-	fmt.Fprintf(w, "  -wrong-seq-offset <n> extra negative TCP sequence offset on fake packets (default 0)\n")
-	fmt.Fprintf(w, "  -ack-timeout          max wait for server ACK after fake injection (default 2s)\n")
-	fmt.Fprintf(w, "  -utls <name>          TLS fingerprint (default: firefox); use \"none\" for legacy template; list below\n")
-	fmt.Fprintf(w, "  -enable-fragment      fragment real ClientHello across TCP writes (default false)\n")
-	fmt.Fprintf(w, "  -split-tls-record     split real ClientHello into multiple TLS records at SNI (default false)\n")
-	fmt.Fprintf(w, "  -fragment-delay       delay between real ClientHello fragments (default 20ms)\n")
-	fmt.Fprintf(w, "  -sni-chunk            max SNI bytes per fragment write after prefix (default 3; 0 = whole name)\n")
+	fmt.Fprintf(w, "  -config <path>             INI config file (default: ./config.ini if it exists)\n")
+	fmt.Fprintf(w, "  -connect-port <port>       default upstream port for bare IPs in -connect-file (default 443)\n")
+	fmt.Fprintf(w, "  -test                      run e2e method test matrix for the selected upstream/-fake-sni pair, then exit\n")
+	fmt.Fprintf(w, "  -fake-sni <hostname>       SNI in the injected ClientHello (comma-separated list supported; required for IPv4/-connect-file)\n")
+	fmt.Fprintf(w, "  -fake-repeat <n>           fake ClientHello injections before real traffic (default 1)\n")
+	fmt.Fprintf(w, "  -fake-delay                delay after fake injection (default 2ms)\n")
+	fmt.Fprintf(w, "  -fake-ttl <n>              fixed IPv4 TTL for fake packets (0 = OS default)\n")
+	fmt.Fprintf(w, "  -fake-auto-ttl <n>         set fake packet TTL to inferred hop count minus n (0 = off)\n")
+	fmt.Fprintf(w, "  -fake-bad-checksum         corrupt TCP checksum on fake packets\n")
+	fmt.Fprintf(w, "  -fake-bad-ts               corrupt TCP timestamp option on fake packets\n")
+	fmt.Fprintf(w, "  -wrong-seq-offset <n>      extra negative TCP sequence offset on fake packets (default 0)\n")
+	fmt.Fprintf(w, "  -ack-timeout               max wait for server ACK after fake injection (default 2s)\n")
+	fmt.Fprintf(w, "  -utls <name>               TLS fingerprint (default: firefox); use \"none\" for legacy template; list below\n")
+	fmt.Fprintf(w, "  -enable-fragment           fragment real ClientHello across TCP writes (default false)\n")
+	fmt.Fprintf(w, "  -split-tls-record          split real ClientHello into multiple TLS records at SNI (default false)\n")
+	fmt.Fprintf(w, "  -fragment-delay            delay between real ClientHello fragments (default 20ms)\n")
+	fmt.Fprintf(w, "  -sni-chunk                 max SNI bytes per fragment write after prefix (default 3; 0 = whole name)\n")
+	fmt.Fprintf(w, "  -auto-switch               enable active periodic probes + spoof-verified IP switching across multi-IP pools\n")
+	fmt.Fprintf(w, "  -switch-probe-sni <host>   target SNI used by -auto-switch probes to verify real DPI bypass\n")
+	fmt.Fprintf(w, "  -switch-probe-interval <d> interval between active IP health probes (default 60s)\n")
+	fmt.Fprintf(w, "  -switch-max-latency <d>    max healthy probe latency before trying standby IPs (default 2s)\n")
 	fmt.Fprintf(w, "\n")
 	fmt.Fprintf(w, "Examples:\n")
 	fmt.Fprintf(w, "  %s -listen 127.0.0.1:8080 -connect example.com:443\n", exe)
-	fmt.Fprintf(w, "  %s -listen 127.0.0.1:8080 -connect 198.51.100.2:443 -fake-sni allowed.example.com\n\n", exe)
+	fmt.Fprintf(w, "  %s -listen 127.0.0.1:8080 -connect 198.51.100.2:443 -fake-sni allowed.example.com\n", exe)
+	fmt.Fprintf(w, "  %s -listen 127.0.0.1:8080 -connect-file ips.txt -fake-sni allowed.example.com -auto-switch -switch-probe-sni target.example.com\n\n", exe)
 	fmt.Fprintf(w, "Valid -utls names:\n\n")
 	fmt.Fprintf(w, "%s", packet.UTLSHelpGroupedCSV())
 	fmt.Fprintf(w, "\nDefault when -utls is omitted: %s. Use -utls none for the legacy fixed ClientHello.\n\n", packet.DefaultUTLSSummary())
@@ -88,6 +97,12 @@ func main() {
 	var fakeTTL, fakeAutoTTL int
 	var fakeBadChecksum, fakeBadTS bool
 	var wrongSeqOffset uint64
+	var optConnectFile string
+	var optConnectPort int
+	var autoSwitch bool
+	var switchProbeSNI string
+	var switchProbeInterval = 60 * time.Second
+	var switchMaxLatency = 2 * time.Second
 	var testMode bool
 	applyOptionDefaults(fileOpts, &optListen, &optConnect, &optFakeSNI, &optUTLS, &injectorMode, &fakeRepeat, &fakeDelay, &ackTimeout, &enableFragment, &fragmentDelay, &sniChunk)
 	if injectorMode == "" {
@@ -111,13 +126,33 @@ func main() {
 	if fileOpts.Has("wrong-seq-offset") {
 		wrongSeqOffset = uint64(fileOpts.WrongSeqOffset)
 	}
+	if fileOpts.Has("connect-file") {
+		optConnectFile = fileOpts.ConnectFile
+	}
+	if fileOpts.Has("connect-port") {
+		optConnectPort = fileOpts.ConnectPort
+	}
+	if fileOpts.Has("auto-switch") {
+		autoSwitch = fileOpts.AutoSwitch
+	}
+	if fileOpts.Has("switch-probe-sni") {
+		switchProbeSNI = fileOpts.SwitchProbeSNI
+	}
+	if fileOpts.Has("switch-probe-interval") {
+		switchProbeInterval = fileOpts.SwitchProbeInterval
+	}
+	if fileOpts.Has("switch-max-latency") {
+		switchMaxLatency = fileOpts.SwitchMaxLatency
+	}
 
 	flag.StringVar(&configPath, "config", configPath, "INI config file (default: ./config.ini if available)")
 	flag.BoolVar(&testMode, "test", false, "run e2e method test matrix for the selected upstream/decoy SNI pair, then exit")
 	flag.StringVar(&injectorMode, "injector", injectorMode, "packet injector backend: active or passive")
 	flag.StringVar(&optListen, "listen", optListen, "listen address host:port (required)")
-	flag.StringVar(&optConnect, "connect", optConnect, "upstream host:port (required)")
-	flag.StringVar(&optFakeSNI, "fake-sni", optFakeSNI, "injected ClientHello SNI (optional if -connect uses a hostname)")
+	flag.StringVar(&optConnect, "connect", optConnect, "upstream host:port or comma-separated IPv4 list (e.g. ip1,ip2:443)")
+	flag.StringVar(&optConnectFile, "connect-file", optConnectFile, "path to IPv4 list file (one IP or ip:port per line; alternative to -connect)")
+	flag.IntVar(&optConnectPort, "connect-port", optConnectPort, "default upstream port for bare IPs in -connect-file (default 443)")
+	flag.StringVar(&optFakeSNI, "fake-sni", optFakeSNI, "injected ClientHello SNI (required for IPv4/-connect-file; optional for hostname -connect)")
 	flag.IntVar(&fakeRepeat, "fake-repeat", fakeRepeat, "number of wrong-seq fake ClientHello injections before real traffic")
 	flag.DurationVar(&fakeDelay, "fake-delay", fakeDelay, "delay after fake injection (0 = none)")
 	flag.IntVar(&fakeTTL, "fake-ttl", fakeTTL, "fixed IPv4 TTL for fake packets (0 = OS default)")
@@ -131,7 +166,20 @@ func main() {
 	flag.DurationVar(&fragmentDelay, "fragment-delay", fragmentDelay, "delay between TCP writes when real ClientHello is split")
 	flag.IntVar(&sniChunk, "sni-chunk", sniChunk, "max SNI hostname bytes per TCP write (0 = entire hostname in one write)")
 	flag.DurationVar(&ackTimeout, "ack-timeout", ackTimeout, "timeout waiting for server ACK after fake injection")
+	flag.BoolVar(&autoSwitch, "auto-switch", autoSwitch, "enable active periodic health probes and spoof-verified IP switching")
+	flag.StringVar(&switchProbeSNI, "switch-probe-sni", switchProbeSNI, "target SNI used by -auto-switch probes to verify real DPI bypass")
+	flag.DurationVar(&switchProbeInterval, "switch-probe-interval", switchProbeInterval, "interval between active IP health probes")
+	flag.DurationVar(&switchMaxLatency, "switch-max-latency", switchMaxLatency, "max healthy probe latency before trying standby IPs")
 	flag.Parse()
+
+	cliVisited := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) { cliVisited[f.Name] = true })
+	if cliVisited["connect-file"] && !cliVisited["connect"] {
+		optConnect = ""
+	}
+	if cliVisited["connect"] && !cliVisited["connect-file"] {
+		optConnectFile = ""
+	}
 
 	fakeSNIArg := strings.TrimSpace(optFakeSNI)
 
@@ -146,8 +194,28 @@ func main() {
 	if testMode {
 		optListen = effectiveListenAddr(optListen, true)
 	}
-	if strings.TrimSpace(optListen) == "" || strings.TrimSpace(optConnect) == "" {
-		log.Fatal("required config: -listen and -connect (or listen/connect in config.ini)")
+	optConnect = strings.TrimSpace(optConnect)
+	optConnectFile = strings.TrimSpace(optConnectFile)
+	if strings.TrimSpace(optListen) == "" || (optConnect == "" && optConnectFile == "") {
+		log.Fatal("required config: -listen and either -connect or -connect-file (or in config.ini)")
+	}
+	if optConnect != "" && optConnectFile != "" {
+		log.Fatal("specify either -connect or -connect-file, not both")
+	}
+	if optConnectPort < 0 || optConnectPort > 65535 {
+		log.Fatal("-connect-port must be between 0 and 65535")
+	}
+	if switchProbeInterval <= 0 {
+		log.Fatal("-switch-probe-interval must be positive (e.g. 60s)")
+	}
+	if switchMaxLatency <= 0 {
+		log.Fatal("-switch-max-latency must be positive (e.g. 2s)")
+	}
+	switchProbeSNI = strings.TrimSpace(switchProbeSNI)
+	if switchProbeSNI != "" {
+		if err := config.ValidateSingleHostname(switchProbeSNI); err != nil {
+			log.Fatalf("invalid -switch-probe-sni: %v", err)
+		}
 	}
 	if fakeRepeat < 1 {
 		log.Fatal("-fake-repeat must be at least 1")
@@ -178,7 +246,13 @@ func main() {
 		log.Fatal(err)
 	}
 	var cfg *config.Config
-	if testMode {
+	if optConnectFile != "" {
+		resolvedConnectFile := optConnectFile
+		if !cliVisited["connect-file"] && configPath != "" && !filepath.IsAbs(resolvedConnectFile) {
+			resolvedConnectFile = filepath.Join(filepath.Dir(configPath), resolvedConnectFile)
+		}
+		cfg, err = config.ConnectFromFile(optListen, resolvedConnectFile, optConnectPort, fakeSNIArg, testMode)
+	} else if testMode {
 		cfg, err = config.ConnectFromCLIAllowListenPortZero(optListen, optConnect, fakeSNIArg)
 	} else {
 		cfg, err = config.ConnectFromCLI(optListen, optConnect, fakeSNIArg)
@@ -187,7 +261,7 @@ func main() {
 		log.Fatal("Invalid configuration: ", err)
 	}
 
-	if fakeSNIArg == "" {
+	if fakeSNIArg == "" && optConnect != "" {
 		if h, _, splitErr := net.SplitHostPort(optConnect); splitErr == nil && !network.IsIPv4(strings.TrimSpace(h)) {
 			log.Printf("warn: -fake-sni omitted; using upstream hostname %q as fake SNI", cfg.FakeSNI)
 		}
@@ -227,8 +301,12 @@ func main() {
 		FakeTTL:         fakeTTL,
 		FakeAutoTTL:     fakeAutoTTL,
 		FakeBadChecksum: fakeBadChecksum,
-		FakeBadTS:       fakeBadTS,
-		WrongSeqOffset:  uint32(wrongSeqOffset),
+		FakeBadTS:           fakeBadTS,
+		WrongSeqOffset:      uint32(wrongSeqOffset),
+		AutoSwitch:          autoSwitch,
+		SwitchProbeSNI:      switchProbeSNI,
+		SwitchProbeInterval: switchProbeInterval,
+		SwitchMaxLatency:    switchMaxLatency,
 	}
 	if testMode {
 		if err := runMethodMatrixCLI(cfg, injector); err != nil {

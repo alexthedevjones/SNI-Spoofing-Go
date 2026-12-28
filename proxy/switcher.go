@@ -1,0 +1,419 @@
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"sni-spoofing-go/config"
+	"sni-spoofing-go/injection"
+)
+
+const (
+	passiveFailureThreshold    = 3
+	defaultSwitchProbeInterval = 60 * time.Second
+	defaultSwitchMaxLatency    = 2 * time.Second
+	switchHysteresisCooldown   = 2 * time.Minute
+	probeTimeout               = 5 * time.Second
+	minStandbySweepInterval    = 30 * time.Second
+)
+
+var ipBackoffSchedule = []time.Duration{
+	2 * time.Minute,
+	5 * time.Minute,
+	15 * time.Minute,
+}
+
+type ipSelector struct {
+	mu              sync.Mutex
+	ips             []string
+	idxByIP         map[string]int
+	active          int
+	passiveFailover bool
+	activeProbing   bool
+	failCounts      []int
+	backoffSteps    []int
+	cooldownUntil   []time.Time
+	lastSwitch      time.Time
+	lastSweep       time.Time
+	triggerCh       chan struct{}
+	logger          *log.Logger
+	quiet           bool
+	now             func() time.Time
+}
+
+func newIPSelector(ips []string, passiveFailover, activeProbing bool, logger *log.Logger, quiet bool) *ipSelector {
+	copied := append([]string(nil), ips...)
+	idxByIP := make(map[string]int, len(copied))
+	for i, ip := range copied {
+		idxByIP[ip] = i
+	}
+	return &ipSelector{
+		ips:             copied,
+		idxByIP:         idxByIP,
+		passiveFailover: passiveFailover && len(copied) > 1,
+		activeProbing:   activeProbing && len(copied) > 1,
+		failCounts:      make([]int, len(copied)),
+		backoffSteps:    make([]int, len(copied)),
+		cooldownUntil:   make([]time.Time, len(copied)),
+		triggerCh:       make(chan struct{}, 1),
+		logger:          logger,
+		quiet:           quiet,
+		now:             time.Now,
+	}
+}
+
+func (s *ipSelector) Current() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.ips) == 0 {
+		return ""
+	}
+	return s.ips[s.active]
+}
+
+// OrderedCandidates returns the active IP first, followed by non-cooled-down
+// standbys in configured order, then cooled-down standbys by earliest expiry.
+func (s *ipSelector) OrderedCandidates() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.ips) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.ips))
+	out = append(out, s.ips[s.active])
+	out = append(out, s.standbysLocked(s.active)...)
+	return out
+}
+
+// StandbyCandidates returns all IPs other than excludeIP ordered by readiness.
+func (s *ipSelector) StandbyCandidates(excludeIP string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	excludeIdx, ok := s.idxByIP[excludeIP]
+	if !ok {
+		excludeIdx = -1
+	}
+	return s.standbysLocked(excludeIdx)
+}
+
+func (s *ipSelector) standbysLocked(excludeIdx int) []string {
+	now := s.now()
+	var ready []string
+	type cooled struct {
+		ip    string
+		until time.Time
+		idx   int
+	}
+	var penalized []cooled
+	for i, ip := range s.ips {
+		if i == excludeIdx {
+			continue
+		}
+		if s.cooldownUntil[i].After(now) {
+			penalized = append(penalized, cooled{ip: ip, until: s.cooldownUntil[i], idx: i})
+		} else {
+			ready = append(ready, ip)
+		}
+	}
+	sort.Slice(penalized, func(i, j int) bool {
+		if penalized[i].until.Equal(penalized[j].until) {
+			return penalized[i].idx < penalized[j].idx
+		}
+		return penalized[i].until.Before(penalized[j].until)
+	})
+	for _, c := range penalized {
+		ready = append(ready, c.ip)
+	}
+	return ready
+}
+
+func (s *ipSelector) RecordSuccess(ip string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx, ok := s.idxByIP[ip]
+	if !ok {
+		return
+	}
+	s.failCounts[idx] = 0
+	s.backoffSteps[idx] = 0
+	s.cooldownUntil[idx] = time.Time{}
+}
+
+func (s *ipSelector) RecordFailure(ip string) {
+	s.mu.Lock()
+	if !s.passiveFailover {
+		s.mu.Unlock()
+		return
+	}
+	idx, ok := s.idxByIP[ip]
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	s.failCounts[idx]++
+	if s.failCounts[idx] < passiveFailureThreshold {
+		s.mu.Unlock()
+		return
+	}
+	if idx != s.active {
+		s.penalizeLocked(idx)
+		s.mu.Unlock()
+		return
+	}
+	if s.activeProbing {
+		s.failCounts[idx] = 0
+		s.mu.Unlock()
+		select {
+		case s.triggerCh <- struct{}{}:
+		default:
+		}
+		return
+	}
+
+	// Passive-only failover: penalize active IP and advance to best standby.
+	oldIP := s.ips[idx]
+	fails := s.failCounts[idx]
+	s.penalizeLocked(idx)
+	standbys := s.standbysLocked(idx)
+	if len(standbys) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	nextIdx := s.idxByIP[standbys[0]]
+	s.active = nextIdx
+	s.failCounts[nextIdx] = 0
+	s.lastSwitch = s.now()
+	newIP := s.ips[nextIdx]
+	s.mu.Unlock()
+
+	if !s.quiet && s.logger != nil {
+		s.logger.Printf("ip-switch: passive failover %s -> %s (%d consecutive handshake failures)", oldIP, newIP, fails)
+	}
+}
+
+func (s *ipSelector) Penalize(ip string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx, ok := s.idxByIP[ip]
+	if !ok {
+		return
+	}
+	s.penalizeLocked(idx)
+}
+
+func (s *ipSelector) penalizeLocked(idx int) {
+	step := s.backoffSteps[idx]
+	if step >= len(ipBackoffSchedule) {
+		step = len(ipBackoffSchedule) - 1
+	}
+	s.cooldownUntil[idx] = s.now().Add(ipBackoffSchedule[step])
+	if s.backoffSteps[idx] < len(ipBackoffSchedule)-1 {
+		s.backoffSteps[idx]++
+	}
+	s.failCounts[idx] = 0
+}
+
+func (s *ipSelector) canLatencySwitch() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastSwitch.IsZero() {
+		return true
+	}
+	return s.now().Sub(s.lastSwitch) >= switchHysteresisCooldown
+}
+
+func (s *ipSelector) canRunSweep() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	if !s.lastSweep.IsZero() && now.Sub(s.lastSweep) < minStandbySweepInterval {
+		return false
+	}
+	s.lastSweep = now
+	return true
+}
+
+func (s *ipSelector) Promote(expectedOld, newIP string, penalizeOld bool, reason string) bool {
+	s.mu.Lock()
+	nextIdx, ok := s.idxByIP[newIP]
+	if !ok || nextIdx == s.active {
+		s.mu.Unlock()
+		return false
+	}
+	oldIdx := s.active
+	oldIP := s.ips[oldIdx]
+	if expectedOld != "" && oldIP != expectedOld {
+		s.mu.Unlock()
+		return false
+	}
+	if penalizeOld {
+		s.penalizeLocked(oldIdx)
+	}
+	s.active = nextIdx
+	s.failCounts[nextIdx] = 0
+	s.backoffSteps[nextIdx] = 0
+	s.cooldownUntil[nextIdx] = time.Time{}
+	s.lastSwitch = s.now()
+	s.mu.Unlock()
+
+	if !s.quiet && s.logger != nil {
+		s.logger.Printf("ip-switch: %s -> %s (%s)", oldIP, newIP, reason)
+	}
+	return true
+}
+
+type probeFunc func(ctx context.Context, targetIP string) (time.Duration, error)
+
+func (s *ipSelector) runAutoSwitchLoop(ctx context.Context, interval, maxLatency time.Duration, probe probeFunc) {
+	if interval <= 0 {
+		interval = defaultSwitchProbeInterval
+	}
+	if maxLatency <= 0 {
+		maxLatency = defaultSwitchMaxLatency
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	badProbes := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.triggerCh:
+			cur := s.Current()
+			if s.tryPromoteStandby(ctx, cur, true, 0, maxLatency, probe) {
+				badProbes = 0
+			}
+		case <-ticker.C:
+			cur := s.Current()
+			lat, err := probe(ctx, cur)
+			if err == nil && lat <= maxLatency {
+				badProbes = 0
+				s.RecordSuccess(cur)
+				continue
+			}
+			badProbes++
+			if !s.quiet && s.logger != nil {
+				if err != nil {
+					s.logger.Printf("ip-probe: active %s failed (%d/2): %v", cur, badProbes, err)
+				} else {
+					s.logger.Printf("ip-probe: active %s slow (%v > %v, %d/2)", cur, lat.Round(time.Millisecond), maxLatency, badProbes)
+				}
+			}
+			if badProbes >= 2 {
+				if s.tryPromoteStandby(ctx, cur, err != nil, lat, maxLatency, probe) {
+					badProbes = 0
+				}
+			}
+		}
+	}
+}
+
+func (s *ipSelector) tryPromoteStandby(ctx context.Context, cur string, hardFail bool, curLat, maxLatency time.Duration, probe probeFunc) bool {
+	if !hardFail && !s.canLatencySwitch() {
+		return false
+	}
+	if !s.canRunSweep() {
+		return false
+	}
+	for _, cand := range s.StandbyCandidates(cur) {
+		if ctx.Err() != nil {
+			return false
+		}
+		lat, err := probe(ctx, cand)
+		if err != nil {
+			s.Penalize(cand)
+			if !s.quiet && s.logger != nil {
+				s.logger.Printf("ip-probe: standby %s failed spoof check: %v", cand, err)
+			}
+			continue
+		}
+		if !hardFail {
+			if lat > maxLatency || (curLat > 0 && lat > curLat*4/5) {
+				continue
+			}
+		}
+		reason := fmt.Sprintf("spoof-verified probe %v", lat.Round(time.Millisecond))
+		if hardFail {
+			reason = fmt.Sprintf("active failed; standby spoof-verified %v", lat.Round(time.Millisecond))
+		}
+		return s.Promote(cur, cand, hardFail, reason)
+	}
+	return false
+}
+
+// probeTargetIP verifies end-to-end SNI spoofing against targetIP by running a
+// real TLS handshake + HTTP GET /cdn-cgi/trace through handleConnectionToIP over
+// an in-memory net.Pipe, reusing the live injector and fragmentation path.
+func probeTargetIP(
+	ctx context.Context,
+	targetIP string,
+	probeSNI string,
+	cfg *config.Config,
+	interfaceIPv4 string,
+	pool *fakeTemplatePool,
+	fakeInjector injection.TCPInjector,
+	opts Options,
+) (time.Duration, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+
+	clientConn, serverConn := net.Pipe()
+	probeOpts := opts
+	probeOpts.Quiet = true
+	probeOpts.Logger = log.New(io.Discard, "", 0)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleConnectionToIP(probeCtx, serverConn, targetIP, cfg, interfaceIPv4, pool, fakeInjector, probeOpts)
+	}()
+
+	start := time.Now()
+	if dl, ok := probeCtx.Deadline(); ok {
+		_ = clientConn.SetDeadline(dl)
+	}
+
+	tlsConn := tls.Client(clientConn, &tls.Config{
+		ServerName: probeSNI,
+		MinVersion: tls.VersionTLS12,
+	})
+	teardown := func() {
+		cancel()
+		_ = clientConn.Close()
+		_ = tlsConn.Close()
+		<-done
+	}
+	if err := tlsConn.HandshakeContext(probeCtx); err != nil {
+		teardown()
+		return 0, fmt.Errorf("tls handshake: %w", err)
+	}
+
+	req := fmt.Sprintf("GET /cdn-cgi/trace HTTP/1.1\r\nHost: %s\r\nUser-Agent: sni-spoofing-probe\r\nConnection: close\r\n\r\n", probeSNI)
+	if _, err := tlsConn.Write([]byte(req)); err != nil {
+		teardown()
+		return 0, fmt.Errorf("http write: %w", err)
+	}
+
+	line, err := bufio.NewReader(tlsConn).ReadString('\n')
+	elapsed := time.Since(start)
+	teardown()
+
+	if err != nil {
+		return 0, fmt.Errorf("http read: %w", err)
+	}
+	if !strings.HasPrefix(line, "HTTP/") {
+		return 0, fmt.Errorf("unexpected response %q", strings.TrimSpace(line))
+	}
+	return elapsed, nil
+}

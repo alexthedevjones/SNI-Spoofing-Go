@@ -248,7 +248,7 @@ func buildPassiveHostFilter(connectIPs []string, connectPort uint16) ([]syscall.
 			return nil, fmt.Errorf("connect IP is not IPv4: %q", s)
 		}
 		hosts = append(hosts, binary.BigEndian.Uint32(ip))
-		if len(hosts) == 16 {
+		if len(hosts) == 20 {
 			break // keep classic BPF jump offsets within uint8
 		}
 	}

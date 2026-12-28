@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -20,6 +21,7 @@ const windowsConnectTimeout = 10 * time.Second
 // "bind: An invalid argument was supplied" on some Windows setups; binding via
 // the same syscalls outside Dial avoids that interaction.
 func dialOutgoing(
+	ctx context.Context,
 	interfaceIPv4, connectIP string, connectPort int,
 	fakeData []byte, bypassMethod string,
 	incomingSock net.Conn,
@@ -77,16 +79,23 @@ func dialOutgoing(
 	copy(raddr.Addr[:], rIP)
 
 	var done atomic.Bool
-	timer := time.AfterFunc(windowsConnectTimeout, func() {
+	closeOnAbort := func() {
 		if done.CompareAndSwap(false, true) {
 			_ = syscall.Closesocket(h)
 		}
-	})
+	}
+	timer := time.AfterFunc(windowsConnectTimeout, closeOnAbort)
+	stopCancel := context.AfterFunc(ctx, closeOnAbort)
 	e = syscall.Connect(h, raddr)
 	timer.Stop()
+	stopCancel()
 	weOwnClose := done.CompareAndSwap(false, true)
 	if !weOwnClose {
-		e = fmt.Errorf("connect %s:%d: timed out", connectIP, connectPort)
+		if ctx.Err() != nil {
+			e = fmt.Errorf("connect %s:%d: %w", connectIP, connectPort, ctx.Err())
+		} else {
+			e = fmt.Errorf("connect %s:%d: timed out", connectIP, connectPort)
+		}
 	}
 	if e != nil {
 		conn.Mu.Lock()

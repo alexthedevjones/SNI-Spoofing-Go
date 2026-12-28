@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"syscall"
@@ -14,6 +15,7 @@ import (
 )
 
 func dialOutgoing(
+	ctx context.Context,
 	interfaceIPv4, connectIP string, connectPort int,
 	fakeData []byte, bypassMethod string,
 	incomingSock net.Conn,
@@ -70,7 +72,7 @@ func dialOutgoing(
 		},
 	}
 
-	outgoingSock, err = dialer.Dial("tcp4", targetAddr)
+	outgoingSock, err = dialer.DialContext(ctx, "tcp4", targetAddr)
 	if err != nil {
 		if registered && conn != nil {
 			conn.Mu.Lock()

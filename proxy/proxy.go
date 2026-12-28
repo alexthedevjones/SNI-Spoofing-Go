@@ -54,6 +54,13 @@ type Options struct {
 	FakeBadTS       bool
 	WrongSeqOffset  uint32
 
+	// Multi-IP active health probing (opt-in; passive failover is automatic
+	// whenever cfg.ExplicitMultiIP is true).
+	AutoSwitch          bool
+	SwitchProbeSNI      string
+	SwitchProbeInterval time.Duration
+	SwitchMaxLatency    time.Duration
+
 	// Logger receives info/error lines. Nil falls back to log.Default(),
 	// which the CLI relies on. The GUI passes a logger backed by a writer
 	// that fans each line out as a Wails event.
@@ -146,8 +153,30 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Rea
 		fakeInjector.Close()
 	}()
 
+	switcher := newIPSelector(cfg.ConnectIPv4s, cfg.ExplicitMultiIP || opts.AutoSwitch, opts.AutoSwitch, logger, opts.Quiet)
 	if !opts.Quiet {
 		logger.Printf("listen: %s", listener.Addr().String())
+		if len(cfg.ConnectIPv4s) > 1 {
+			mode := "dial-fallback"
+			if opts.AutoSwitch {
+				mode = "auto-switch"
+			} else if cfg.ExplicitMultiIP {
+				mode = "passive-failover"
+			}
+			logger.Printf("upstream pool: %d IPs (active %s, mode %s)", len(cfg.ConnectIPv4s), switcher.Current(), mode)
+		}
+	}
+	if opts.AutoSwitch && len(cfg.ConnectIPv4s) > 1 {
+		probeSNI := strings.TrimSpace(opts.SwitchProbeSNI)
+		if probeSNI == "" {
+			probeSNI = strings.TrimSpace(strings.Split(cfg.FakeSNI, ",")[0])
+			if !opts.Quiet {
+				logger.Printf("warn: -switch-probe-sni not set; falling back to %q (set a real target SNI for stronger spoof verification)", probeSNI)
+			}
+		}
+		go switcher.runAutoSwitchLoop(ctx, opts.SwitchProbeInterval, opts.SwitchMaxLatency, func(pCtx context.Context, ip string) (time.Duration, error) {
+			return probeTargetIP(pCtx, ip, probeSNI, cfg, interfaceIPv4, pool, fakeInjector, opts)
+		})
 	}
 	if ready != nil {
 		ready <- Ready{ListenAddr: listener.Addr().String()}
@@ -197,7 +226,7 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Rea
 
 		go func() {
 			defer func() { <-sem }()
-			handleConnection(ctx, incomingSock, cfg, interfaceIPv4, pool, fakeInjector, opts)
+			handleConnection(ctx, incomingSock, cfg, interfaceIPv4, pool, fakeInjector, switcher, opts)
 		}()
 	}
 }
@@ -234,6 +263,21 @@ func candidateConnectIPs(cfg *config.Config) []string {
 	return ips
 }
 
+func handleConnectionToIP(
+	ctx context.Context,
+	incomingSock net.Conn,
+	targetIP string,
+	cfg *config.Config,
+	interfaceIPv4 string,
+	pool *fakeTemplatePool,
+	fakeInjector injection.TCPInjector,
+	opts Options,
+) {
+	// Pin a single-IP selector with failover disabled so probes test targetIP exclusively.
+	pinned := newIPSelector([]string{targetIP}, false, false, opts.logger(), true)
+	handleConnection(ctx, incomingSock, cfg, interfaceIPv4, pool, fakeInjector, pinned, opts)
+}
+
 func handleConnection(
 	ctx context.Context,
 	incomingSock net.Conn,
@@ -241,6 +285,7 @@ func handleConnection(
 	interfaceIPv4 string,
 	pool *fakeTemplatePool,
 	fakeInjector injection.TCPInjector,
+	switcher *ipSelector,
 	opts Options,
 ) {
 	logger := opts.logger()
@@ -299,17 +344,26 @@ func handleConnection(
 		}()
 	}
 
+	candidates := candidateConnectIPs(cfg)
+	if switcher != nil {
+		candidates = switcher.OrderedCandidates()
+	}
 	var dialErr error
-	for _, targetIP := range candidateConnectIPs(cfg) {
+	var usedIP string
+	for _, targetIP := range candidates {
 		if ctx.Err() != nil {
 			return
 		}
 		outgoingSock, conn, _, dialErr = dialOutgoing(
-			interfaceIPv4, targetIP, cfg.ConnectPort,
+			ctx, interfaceIPv4, targetIP, cfg.ConnectPort,
 			fakeData, "wrong_seq", incomingSock, fakeInjector, opts,
 		)
 		if dialErr == nil {
+			usedIP = targetIP
 			break
+		}
+		if switcher != nil {
+			switcher.RecordFailure(targetIP)
 		}
 		if !opts.Quiet {
 			logger.Printf("warn: connect %s:%d failed: %v", targetIP, cfg.ConnectPort, dialErr)
@@ -317,7 +371,7 @@ func handleConnection(
 	}
 	if dialErr != nil {
 		if !opts.Quiet {
-			logger.Printf("error: failed to connect to %s:%d: %v", cfg.ConnectIP, cfg.ConnectPort, dialErr)
+			logger.Printf("error: failed to connect to %d upstream IP(s) on port %d: %v", len(candidates), cfg.ConnectPort, dialErr)
 		}
 		return
 	}
@@ -336,18 +390,27 @@ func handleConnection(
 	select {
 	case msg := <-conn.T2aChan:
 		if msg == "unexpected_close" {
+			if switcher != nil {
+				switcher.RecordFailure(usedIP)
+			}
 			if !opts.Quiet {
 				logger.Printf("warn: proxy: injector aborted handshake")
 			}
 			return
 		}
 		if msg != "fake_data_ack_recv" {
+			if switcher != nil {
+				switcher.RecordFailure(usedIP)
+			}
 			if !opts.Quiet {
 				logger.Printf("warn: unexpected t2a msg: %q", msg)
 			}
 			return
 		}
 	case <-timer.C:
+		if switcher != nil {
+			switcher.RecordFailure(usedIP)
+		}
 		if !opts.Quiet {
 			logger.Printf("warn: proxy: ACK timeout after %v", opts.AckTimeout)
 		}
@@ -381,11 +444,17 @@ func handleConnection(
 			return
 		}
 		if err := writeFragmentedClientHello(outgoingSock, res.rec, opts.FragmentDelay, opts.SNIChunk, opts.SplitTLSRecord, false, !opts.Quiet, logger); err != nil {
+			if switcher != nil {
+				switcher.RecordFailure(usedIP)
+			}
 			if !opts.Quiet {
 				logger.Printf("error: ClientHello fragment: %v", err)
 			}
 			return
 		}
+	}
+	if switcher != nil {
+		switcher.RecordSuccess(usedIP)
 	}
 
 	type halfCloser interface{ CloseWrite() error }

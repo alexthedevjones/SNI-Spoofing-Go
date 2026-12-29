@@ -107,9 +107,6 @@ func injectWrongSeqClientHello(nicMTU int, template []byte, conn *FakeInjectiveC
 		if err := send(pkt); err != nil {
 			return err
 		}
-		if !isLast && conn.FakeFragmentDelay > 0 && !sleepWhileContinue(conn.FakeFragmentDelay, shouldContinue) {
-			return errInjectionCanceled
-		}
 	}
 	return nil
 }

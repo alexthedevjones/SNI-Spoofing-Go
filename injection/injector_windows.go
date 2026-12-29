@@ -259,14 +259,7 @@ func (f *FakeTcpInjector) onInboundPacket(raw []byte, addr *godivert.Address, co
 	}
 
 	// CDNs differ on seq/ack fields after the wrong-seq fake; accept a strict match or a peer ACK.
-	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
-		strict := postFakeInboundStrictOK(seqNum, ackNum, conn)
-		permissive := postFakeInboundPermissiveOK(flags)
-		if !strict && !permissive {
-			f.onUnexpectedPacket(raw, addr, conn,
-				fmt.Sprintf("unexpected inbound after fake seq=%d ack=%d synAck=%d syn=%d strict=%v", seqNum, ackNum, conn.SynAckSeq, conn.SynSeq, strict))
-			return
-		}
+	if postFakeInboundPermissiveOK(flags) && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
 		conn.Monitor = false
 		_ = f.sendPacket(raw, addr)
 		select {
@@ -406,8 +399,12 @@ func (f *FakeTcpInjector) RegisterConn(conn *FakeInjectiveConnection) {
 }
 
 func (f *FakeTcpInjector) UnregisterConn(conn *FakeInjectiveConnection) {
-	f.Connections.CompareAndDelete(conn.ID, conn)
-	f.byLocalPort.CompareAndDelete(conn.SrcPort, conn)
+	conn.Mu.Lock()
+	id := conn.ID
+	port := conn.SrcPort
+	conn.Mu.Unlock()
+	f.Connections.CompareAndDelete(id, conn)
+	f.byLocalPort.CompareAndDelete(port, conn)
 }
 
 func (f *FakeTcpInjector) bindObservedTuple(conn *FakeInjectiveConnection, srcKey [4]byte, srcPort uint16) {

@@ -24,6 +24,13 @@ const (
 	passiveSnapLen    = ethernetHeaderLen + 128 // Ethernet + max 60B IPv4 + max 60B TCP headers
 )
 
+var passiveSendBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 2048)
+		return &b
+	},
+}
+
 type passiveFakeTcpInjector struct {
 	fd      int
 	ifindex int
@@ -33,8 +40,6 @@ type passiveFakeTcpInjector struct {
 
 	Connections sync.Map
 	byLocalPort sync.Map
-	localIP     string
-	connectIP   string
 	connectPort uint16
 	nicMTU      int
 
@@ -43,8 +48,9 @@ type passiveFakeTcpInjector struct {
 
 	injectorReady chan struct{}
 	closeOnce     sync.Once
-	sendMu        sync.Mutex
-	sendBuf       []byte
+	fdMu          sync.RWMutex
+	closed        bool
+	wg            sync.WaitGroup
 }
 
 func newPassiveFakeTcpInjector(interfaceIP string, connectIPv4s []string, connectPort uint16) (TCPInjector, error) {
@@ -82,7 +88,9 @@ func newPassiveFakeTcpInjector(interfaceIP string, connectIPv4s []string, connec
 		}
 	}
 	tv := unix.NsecToTimeval((100 * time.Millisecond).Nanoseconds())
-	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv)
+	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
+		return cleanup(fmt.Errorf("AF_PACKET SO_RCVTIMEO: %w", err))
+	}
 	if err := attachPassiveHostFilter(fd, ips, connectPort); err != nil {
 		log.Printf("passive: filter not installed (%v); filtering in userspace", err)
 	}
@@ -97,14 +105,11 @@ func newPassiveFakeTcpInjector(interfaceIP string, connectIPv4s []string, connec
 	return &passiveFakeTcpInjector{
 		fd:            fd,
 		ifindex:       iface.Index,
-		localIP:       interfaceIP,
-		connectIP:     ips[0],
 		connectPort:   connectPort,
 		nicMTU:        mtu,
 		ctx:           ctx,
 		cancel:        cancel,
 		injectorReady: make(chan struct{}),
-		sendBuf:       make([]byte, 0, 2048),
 	}, nil
 }
 
@@ -143,6 +148,17 @@ func interfaceByIPv4(localIPv4 string) (*net.Interface, error) {
 }
 
 func (f *passiveFakeTcpInjector) Start() error {
+	f.fdMu.RLock()
+	if f.closed || f.fd < 0 {
+		f.fdMu.RUnlock()
+		close(f.injectorReady)
+		return nil
+	}
+	fd := f.fd
+	f.wg.Add(1)
+	f.fdMu.RUnlock()
+	defer f.wg.Done()
+
 	close(f.injectorReady)
 	buf := make([]byte, 2048)
 	var backoff time.Duration
@@ -150,7 +166,7 @@ func (f *passiveFakeTcpInjector) Start() error {
 		if f.ctx.Err() != nil {
 			return nil
 		}
-		n, _, err := unix.Recvfrom(f.fd, buf, 0)
+		n, _, err := unix.Recvfrom(fd, buf, 0)
 		if err != nil {
 			if err == unix.EINTR || err == unix.EAGAIN || err == unix.EWOULDBLOCK {
 				continue
@@ -164,7 +180,11 @@ func (f *passiveFakeTcpInjector) Start() error {
 			} else if backoff < 250*time.Millisecond {
 				backoff = min(backoff*2, 250*time.Millisecond)
 			}
-			time.Sleep(backoff)
+			select {
+			case <-time.After(backoff):
+			case <-f.ctx.Done():
+				return nil
+			}
 			continue
 		}
 		backoff = 0
@@ -183,9 +203,16 @@ func (f *passiveFakeTcpInjector) WaitInjectorReady() error {
 func (f *passiveFakeTcpInjector) Close() {
 	f.closeOnce.Do(func() {
 		f.cancel()
-		if f.fd >= 0 {
-			_ = unix.Close(f.fd)
-			f.fd = -1
+		f.fdMu.Lock()
+		f.closed = true
+		f.fdMu.Unlock()
+		f.wg.Wait()
+		f.fdMu.Lock()
+		fd := f.fd
+		f.fd = -1
+		f.fdMu.Unlock()
+		if fd >= 0 {
+			_ = unix.Close(fd)
 		}
 	})
 }
@@ -397,12 +424,7 @@ func (f *passiveFakeTcpInjector) onInboundPacket(raw []byte, conn *FakeInjective
 		return
 	}
 
-	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
-		strict := postFakeInboundStrictOK(seqNum, ackNum, conn)
-		if !strict && !postFakeInboundPermissiveOK(flags) {
-			f.onUnexpectedPacket(raw, conn, fmt.Sprintf("unexpected inbound after fake seq=%d ack=%d synAck=%d syn=%d strict=%v", seqNum, ackNum, conn.SynAckSeq, conn.SynSeq, strict))
-			return
-		}
+	if postFakeInboundPermissiveOK(flags) && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
 		conn.Monitor = false
 		select {
 		case conn.T2aChan <- "fake_data_ack_recv":
@@ -450,6 +472,13 @@ func (f *passiveFakeTcpInjector) onOutboundPacket(raw []byte, conn *FakeInjectiv
 		}
 		rawCopy := make([]byte, len(raw))
 		copy(rawCopy, raw)
+		f.fdMu.RLock()
+		if f.closed {
+			f.fdMu.RUnlock()
+			return
+		}
+		f.wg.Add(1)
+		f.fdMu.RUnlock()
 		conn.FakeInjectInProgress.Store(true)
 		go f.runFakeInjection(rawCopy, conn)
 		return
@@ -459,7 +488,11 @@ func (f *passiveFakeTcpInjector) onOutboundPacket(raw []byte, conn *FakeInjectiv
 }
 
 func (f *passiveFakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInjectiveConnection) {
+	defer f.wg.Done()
 	defer conn.FakeInjectInProgress.Store(false)
+	shouldContinue := func() bool {
+		return f.ctx.Err() == nil && conn.IsMonitoring()
+	}
 
 	time.Sleep(1 * time.Millisecond)
 
@@ -488,10 +521,10 @@ func (f *passiveFakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInje
 	}
 	var identCounter uint16
 	for i := 0; i < repeat; i++ {
-		if !conn.IsMonitoring() {
+		if !shouldContinue() {
 			return
 		}
-		if err := injectWrongSeqClientHello(f.nicMTU, rawCopy, conn, &identCounter, conn.IsMonitoring, f.sendRawPacket); err != nil {
+		if err := injectWrongSeqClientHello(f.nicMTU, rawCopy, conn, &identCounter, shouldContinue, f.sendRawPacket); err != nil {
 			if err == errInjectionCanceled {
 				return
 			}
@@ -502,12 +535,12 @@ func (f *passiveFakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInje
 			return
 		}
 		log.Printf("injector: fake ClientHello sent (%d/%d, %d bytes, %d segment(s))", i+1, repeat, total, segPerInject)
-		if i+1 < repeat && conn.FakeDelay > 0 && !sleepWhileContinue(jitterDuration(conn.FakeDelay), conn.IsMonitoring) {
+		if i+1 < repeat && conn.FakeDelay > 0 && !sleepWhileContinue(jitterDuration(conn.FakeDelay), shouldContinue) {
 			return
 		}
 	}
-	if conn.FakeRST && conn.IsMonitoring() {
-		if err := injectFakeRST(rawCopy, conn, &identCounter, conn.IsMonitoring, f.sendRawPacket); err != nil {
+	if conn.FakeRST && shouldContinue() {
+		if err := injectFakeRST(rawCopy, conn, &identCounter, shouldContinue, f.sendRawPacket); err != nil {
 			if err == errInjectionCanceled {
 				return
 			}
@@ -529,19 +562,31 @@ func (f *passiveFakeTcpInjector) sendRawPacket(rawIP []byte) error {
 	copy(addr[:], hdr[:6])
 	need := ethernetHeaderLen + len(rawIP)
 
-	f.sendMu.Lock()
-	defer f.sendMu.Unlock()
-	if cap(f.sendBuf) < need {
-		f.sendBuf = make([]byte, need)
+	bufPtr := passiveSendBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	if cap(buf) < need {
+		buf = make([]byte, need)
 	} else {
-		f.sendBuf = f.sendBuf[:need]
+		buf = buf[:need]
 	}
-	copy(f.sendBuf, hdr)
-	copy(f.sendBuf[ethernetHeaderLen:], rawIP)
-	return unix.Sendto(f.fd, f.sendBuf, 0, &unix.SockaddrLinklayer{
+	copy(buf, hdr)
+	copy(buf[ethernetHeaderLen:], rawIP)
+	defer func() {
+		*bufPtr = buf[:0]
+		passiveSendBufPool.Put(bufPtr)
+	}()
+
+	f.fdMu.RLock()
+	if f.closed || f.fd < 0 {
+		f.fdMu.RUnlock()
+		return unix.EBADF
+	}
+	err := unix.Sendto(f.fd, buf, 0, &unix.SockaddrLinklayer{
 		Protocol: htons(unix.ETH_P_IP),
 		Ifindex:  f.ifindex,
 		Halen:    6,
 		Addr:     addr,
 	})
+	f.fdMu.RUnlock()
+	return err
 }

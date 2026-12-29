@@ -60,7 +60,7 @@ func DefaultConfig(injector string) ProxyConfig {
 		FakeDelayMs:     2,
 		AckTimeoutMs:    2000,
 		EnableFragment:  false,
-		FragmentDelayMs: 500,
+		FragmentDelayMs: 20,
 		SNIChunk:        3,
 	}
 }

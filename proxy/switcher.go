@@ -83,11 +83,11 @@ func (s *ipSelector) Current() string {
 // OrderedCandidates returns the active IP first, followed by non-cooled-down
 // standbys in configured order, then cooled-down standbys by earliest expiry.
 func (s *ipSelector) OrderedCandidates() []string {
+	if len(s.ips) <= 1 {
+		return s.ips
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.ips) == 0 {
-		return nil
-	}
 	out := make([]string, 0, len(s.ips))
 	out = append(out, s.ips[s.active])
 	out = append(out, s.standbysLocked(s.active)...)
@@ -137,6 +137,9 @@ func (s *ipSelector) standbysLocked(excludeIdx int) []string {
 }
 
 func (s *ipSelector) RecordSuccess(ip string) {
+	if !s.passiveFailover {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	idx, ok := s.idxByIP[ip]
@@ -293,6 +296,8 @@ func (s *ipSelector) runAutoSwitchLoop(ctx context.Context, interval, maxLatency
 			cur := s.Current()
 			if s.tryPromoteStandby(ctx, cur, true, 0, maxLatency, probe) {
 				badProbes = 0
+			} else if badProbes < 1 {
+				badProbes = 1
 			}
 		case <-ticker.C:
 			cur := s.Current()
@@ -384,10 +389,9 @@ func probeTargetIP(
 		_ = clientConn.SetDeadline(dl)
 	}
 
-	tlsConn := tls.Client(clientConn, &tls.Config{
-		ServerName: probeSNI,
-		MinVersion: tls.VersionTLS12,
-	})
+	tlsCfg := testTLSConfig(probeSNI)
+	tlsCfg.MinVersion = tls.VersionTLS12
+	tlsConn := tls.Client(clientConn, tlsCfg)
 	teardown := func() {
 		cancel()
 		_ = clientConn.Close()

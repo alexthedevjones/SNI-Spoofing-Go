@@ -32,6 +32,7 @@ import (
 const (
 	firstClientHelloTimeout = 10 * time.Second
 	halfCloseDrainTimeout   = 2 * time.Second
+	multiIPDialTimeout      = 4 * time.Second
 	maxConcurrentConns      = 512
 	StartReadyTimeout       = 15 * time.Second
 	minTemplatePoolSize     = 4
@@ -93,8 +94,10 @@ type Ready struct {
 // once the listener is bound (or immediately on a start-up error).
 func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Ready) error {
 	logger := opts.logger()
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
 
-	pool, err := newFakeTemplatePool(ctx, cfg.FakeSNI, cfg.UTLSClientHello)
+	pool, err := newFakeTemplatePool(runCtx, cfg.FakeSNI, cfg.UTLSClientHello)
 	if err != nil {
 		wrapped := fmt.Errorf("ClientHello build: %w", err)
 		if ready != nil {
@@ -151,9 +154,10 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Rea
 	var fatalInjectorErr atomic.Pointer[error]
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 		case err := <-injectorErr:
 			fatalInjectorErr.Store(&err)
+			runCancel()
 		}
 		_ = listener.Close()
 		fakeInjector.Close()
@@ -180,7 +184,7 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Rea
 				logger.Printf("warn: -switch-probe-sni not set; falling back to %q (set a real target SNI for stronger spoof verification)", probeSNI)
 			}
 		}
-		go switcher.runAutoSwitchLoop(ctx, opts.SwitchProbeInterval, opts.SwitchMaxLatency, func(pCtx context.Context, ip string) (time.Duration, error) {
+		go switcher.runAutoSwitchLoop(runCtx, opts.SwitchProbeInterval, opts.SwitchMaxLatency, func(pCtx context.Context, ip string) (time.Duration, error) {
 			return probeTargetIP(pCtx, ip, probeSNI, cfg, interfaceIPv4, pool, fakeInjector, opts)
 		})
 	}
@@ -194,11 +198,11 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Rea
 	for {
 		incomingSock, err := listener.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
 			if errPtr := fatalInjectorErr.Load(); errPtr != nil {
 				return fmt.Errorf("injector: %w", *errPtr)
+			}
+			if runCtx.Err() != nil {
+				return nil
 			}
 			if !opts.Quiet {
 				logger.Printf("error: accept error: %v", err)
@@ -210,7 +214,10 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Rea
 			}
 			select {
 			case <-time.After(acceptBackoff):
-			case <-ctx.Done():
+			case <-runCtx.Done():
+				if errPtr := fatalInjectorErr.Load(); errPtr != nil {
+					return fmt.Errorf("injector: %w", *errPtr)
+				}
 				return nil
 			}
 			continue
@@ -225,14 +232,17 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Rea
 
 		select {
 		case sem <- struct{}{}:
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			_ = incomingSock.Close()
+			if errPtr := fatalInjectorErr.Load(); errPtr != nil {
+				return fmt.Errorf("injector: %w", *errPtr)
+			}
 			return nil
 		}
 
 		go func() {
 			defer func() { <-sem }()
-			handleConnection(ctx, incomingSock, cfg, interfaceIPv4, pool, fakeInjector, switcher, opts)
+			handleConnection(runCtx, incomingSock, cfg, interfaceIPv4, pool, fakeInjector, switcher, opts)
 		}()
 	}
 }
@@ -354,9 +364,11 @@ func handleConnection(
 		}()
 	}
 
-	candidates := candidateConnectIPs(cfg)
+	var candidates []string
 	if switcher != nil {
 		candidates = switcher.OrderedCandidates()
+	} else {
+		candidates = candidateConnectIPs(cfg)
 	}
 	var dialErr error
 	var usedIP string
@@ -364,10 +376,18 @@ func handleConnection(
 		if ctx.Err() != nil {
 			return
 		}
+		dialCtx := ctx
+		var dialCancel context.CancelFunc
+		if len(candidates) > 1 {
+			dialCtx, dialCancel = context.WithTimeout(ctx, multiIPDialTimeout)
+		}
 		outgoingSock, conn, _, dialErr = dialOutgoing(
-			ctx, interfaceIPv4, targetIP, cfg.ConnectPort,
+			dialCtx, interfaceIPv4, targetIP, cfg.ConnectPort,
 			fakeData, "wrong_seq", incomingSock, fakeInjector, opts,
 		)
+		if dialCancel != nil {
+			dialCancel()
+		}
 		if dialErr == nil {
 			usedIP = targetIP
 			break
@@ -479,9 +499,19 @@ func handleConnection(
 
 func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, opts Options, logger *log.Logger, onHandshakeResult func(ok bool)) {
 	var isHRR bool
+	var isAlert bool
+	var isTruncated bool
 	if checkHRR {
-		prefix := peekServerHelloPrefix(outgoingSock, firstClientHelloTimeout)
+		prefix, perr := peekServerHelloPrefix(outgoingSock, firstClientHelloTimeout)
+		if len(prefix) == 0 && perr != nil {
+			if onHandshakeResult != nil {
+				onHandshakeResult(false)
+			}
+			return
+		}
 		if len(prefix) > 0 {
+			isAlert = prefix[0] == 21
+			isTruncated = perr != nil && prefix[0] == 22 && len(prefix) < 43
 			_ = incomingSock.SetWriteDeadline(time.Now().Add(firstClientHelloTimeout))
 			_, werr := incomingSock.Write(prefix)
 			_ = incomingSock.SetWriteDeadline(time.Time{})
@@ -491,7 +521,7 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 			isHRR = packet.IsHelloRetryRequest(prefix)
 		}
 	}
-	if !isHRR && onHandshakeResult != nil {
+	if !isHRR && !isAlert && !isTruncated && onHandshakeResult != nil {
 		onHandshakeResult(true)
 	}
 
@@ -537,13 +567,14 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 
 // peekServerHelloPrefix reads up to 43 initial bytes from the server so we can
 // detect a TLS 1.3 HelloRetryRequest without stalling non-TLS or short records.
-func peekServerHelloPrefix(outgoingSock net.Conn, timeout time.Duration) []byte {
+func peekServerHelloPrefix(outgoingSock net.Conn, timeout time.Duration) ([]byte, error) {
 	const hrrHeaderLen = 43
 	buf := make([]byte, hrrHeaderLen)
 	_ = outgoingSock.SetReadDeadline(time.Now().Add(timeout))
 	defer func() { _ = outgoingSock.SetReadDeadline(time.Time{}) }()
 
 	n := 0
+	var lastErr error
 	for n < hrrHeaderLen {
 		k, err := outgoingSock.Read(buf[n:])
 		if k > 0 {
@@ -556,10 +587,11 @@ func peekServerHelloPrefix(outgoingSock net.Conn, timeout time.Duration) []byte 
 			}
 		}
 		if err != nil {
+			lastErr = err
 			break
 		}
 	}
-	return buf[:n]
+	return buf[:n], lastErr
 }
 
 // forwardHRRClientHello2 reads the client's post-HRR TLS record(s): an optional
@@ -567,6 +599,9 @@ func peekServerHelloPrefix(outgoingSock net.Conn, timeout time.Duration) []byte 
 // writeFragmentedClientHello with the active fragmentation/record-split options).
 // Returns true if normal relay should continue afterwards.
 func forwardHRRClientHello2(incomingSock, outgoingSock net.Conn, serverDone *atomic.Bool, opts Options, logger *log.Logger) bool {
+	if serverDone != nil && serverDone.Load() {
+		return false
+	}
 	_ = incomingSock.SetReadDeadline(time.Now().Add(firstClientHelloTimeout))
 	defer func() {
 		if serverDone != nil && serverDone.Load() {
@@ -719,13 +754,18 @@ func cloneFakeRecord(tpl []byte) ([]byte, error) {
 	out := make([]byte, len(tpl))
 	copy(out, tpl)
 	if len(out) >= 43 {
-		if _, err := crand.Read(out[11:43]); err != nil {
+		var rnd [64]byte
+		n := 32
+		hasSessionID := len(out) >= 76 && out[43] == 32
+		if hasSessionID {
+			n = 64
+		}
+		if _, err := crand.Read(rnd[:n]); err != nil {
 			return nil, err
 		}
-	}
-	if len(out) >= 76 && out[43] == 32 {
-		if _, err := crand.Read(out[44:76]); err != nil {
-			return nil, err
+		copy(out[11:43], rnd[:32])
+		if hasSessionID {
+			copy(out[44:76], rnd[32:64])
 		}
 	}
 	return out, nil
@@ -735,7 +775,7 @@ func writeFragmentedClientHello(outgoing net.Conn, rec []byte, delay time.Durati
 	var frags [][]byte
 	mode := "tcp"
 	if splitTLSRecord {
-		if split, ok := packet.SplitTLSRecord(rec, sniChunkBytes, true); ok {
+		if split, ok := packet.SplitTLSRecord(rec, true); ok {
 			frags = split
 			mode = "tls-record"
 		}

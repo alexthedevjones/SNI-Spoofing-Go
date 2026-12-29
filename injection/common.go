@@ -28,15 +28,14 @@ const (
 type FakeInjectiveConnection struct {
 	*connection.MonitorConnection
 
-	FakeData          []byte
-	FakeSent          atomic.Bool
-	T2aChan           chan string
-	BypassMethod      string
-	PeerSock          net.Conn
-	FakeRepeat        int
-	FakeDelay         time.Duration
-	FragmentDelay     time.Duration
-	FakeFragmentDelay time.Duration
+	FakeData      []byte
+	FakeSent      atomic.Bool
+	T2aChan       chan string
+	BypassMethod  string
+	PeerSock      net.Conn
+	FakeRepeat    int
+	FakeDelay     time.Duration
+	FragmentDelay time.Duration
 
 	// Decoy invalidation options (all opt-in; zero values preserve default wrong-seq behavior).
 	FakeTTL         int
@@ -101,7 +100,13 @@ func (conn *FakeInjectiveConnection) IsMonitoring() bool {
 // destination server from receiving or ACKing the fake ClientHello.
 // FakeBadTS is excluded because RFC 7323 PAWS still elicits a duplicate ACK.
 func (conn *FakeInjectiveConnection) ExpectsNoServerAck() bool {
-	return conn.FakeTTL > 0 || conn.FakeAutoTTL > 0 || conn.FakeBadChecksum || (conn.FakeMD5Sig && !conn.MD5SigSkipped.Load()) || conn.FakeNoAck
+	conn.Mu.Lock()
+	defer conn.Mu.Unlock()
+	return conn.expectsNoServerAckLocked()
+}
+
+func (conn *FakeInjectiveConnection) expectsNoServerAckLocked() bool {
+	return conn.FakeTTL > 0 || (conn.FakeAutoTTL > 0 && conn.SynAckTTL > 0) || conn.FakeBadChecksum || (conn.FakeMD5Sig && !conn.MD5SigSkipped.Load()) || conn.FakeNoAck
 }
 
 // MarkFakeSent records completion of fake injection under conn.Mu to avoid
@@ -114,7 +119,7 @@ func (conn *FakeInjectiveConnection) MarkFakeSent() {
 	if !conn.Monitor {
 		return
 	}
-	if conn.ExpectsNoServerAck() || conn.PostFakeAckObserved.Load() {
+	if conn.expectsNoServerAckLocked() || conn.PostFakeAckObserved.Load() {
 		conn.Monitor = false
 		select {
 		case conn.T2aChan <- "fake_data_ack_recv":

@@ -16,9 +16,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"sni-spoofing-go/config"
@@ -294,12 +294,26 @@ func runMethodE2EQuiet(parent context.Context, cfg *config.Config, opts Options,
 
 func runMethodE2E(parent context.Context, cfg *config.Config, opts Options, requests int) error {
 	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
-
 	ready := make(chan Ready, 1)
 	proxyErr := make(chan error, 1)
 	go func() {
 		proxyErr <- Run(ctx, cfg, opts, ready)
+	}()
+	stopped := false
+	drainBounded := false
+	defer func() {
+		cancel()
+		if stopped {
+			return
+		}
+		if drainBounded {
+			select {
+			case <-proxyErr:
+			case <-time.After(2 * time.Second):
+			}
+			return
+		}
+		<-proxyErr
 	}()
 
 	var listenAddr string
@@ -310,18 +324,19 @@ func runMethodE2E(parent context.Context, cfg *config.Config, opts Options, requ
 		}
 		listenAddr = loopbackListenAddr(r.ListenAddr)
 	case err := <-proxyErr:
+		stopped = true
 		return fmt.Errorf("method test: tunnel stopped before ready: %w", err)
 	case <-parent.Done():
+		drainBounded = true
 		return parent.Err()
 	case <-time.After(StartReadyTimeout):
+		drainBounded = true
 		return fmt.Errorf("method test: tunnel start timeout")
 	}
 
 	if err := fetchE2EDNSJSON(ctx, listenAddr, requests); err != nil {
 		return fmt.Errorf("e2e request failed: %w", err)
 	}
-	cancel()
-	<-proxyErr
 	return nil
 }
 

@@ -276,13 +276,7 @@ func (f *FakeTcpInjector) onInboundPacket(raw []byte, conn *FakeInjectiveConnect
 	}
 
 	// CDNs differ on seq/ack fields after the wrong-seq fake; accept a strict match or a peer ACK.
-	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
-		strict := postFakeInboundStrictOK(seqNum, ackNum, conn)
-		if !strict && !postFakeInboundPermissiveOK(flags) {
-			f.onUnexpectedPacket(raw, conn,
-				fmt.Sprintf("unexpected inbound after fake seq=%d ack=%d synAck=%d syn=%d strict=%v", seqNum, ackNum, conn.SynAckSeq, conn.SynSeq, strict))
-			return
-		}
+	if postFakeInboundPermissiveOK(flags) && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
 		conn.Monitor = false
 		select {
 		case conn.T2aChan <- "fake_data_ack_recv":

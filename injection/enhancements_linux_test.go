@@ -4,6 +4,7 @@ package injection
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"syscall"
 	"testing"
@@ -141,9 +142,17 @@ func TestMarkFakeSentDecoyAndAckSemantics(t *testing.T) {
 		t.Fatal("FakeBadTS alone should wait for server PAWS duplicate ACK")
 	}
 
+	// FakeAutoTTL without observed SynAckTTL keeps OS default TTL, so it must wait for server ACK.
+	noSynAck := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, []byte("x"), "wrong_seq", nil, 1, 0, 0)
+	noSynAck.FakeAutoTTL = 2
+	noSynAck.MarkFakeSent()
+	if !noSynAck.IsMonitoring() {
+		t.Fatal("FakeAutoTTL with SynAckTTL=0 should wait for server ACK")
+	}
+
 	// Decoy invalidation that drops packets before the server (TTL, bad checksum) unblocks immediately.
 	for _, mutate := range []func(*FakeInjectiveConnection){
-		func(c *FakeInjectiveConnection) { c.FakeAutoTTL = 2 },
+		func(c *FakeInjectiveConnection) { c.FakeAutoTTL = 2; c.SynAckTTL = 54 },
 		func(c *FakeInjectiveConnection) { c.FakeTTL = 5 },
 		func(c *FakeInjectiveConnection) { c.FakeBadChecksum = true },
 		func(c *FakeInjectiveConnection) { c.FakeMD5Sig = true },
@@ -462,4 +471,44 @@ func TestInjectFakeNoAckAndFakeRST(t *testing.T) {
 	if emitted != 0 {
 		t.Fatalf("FakeNoAck-only FakeRST emitted %d packets, want 0", emitted)
 	}
+}
+
+func TestLinuxInjectorCloseSendRawRace(t *testing.T) {
+	pkt := makeEthIPv4TCPFrame(20, 40, [4]byte{10, 0, 0, 2}, [4]byte{1, 1, 1, 1}, 40000, 443)[ethernetHeaderLen:]
+	// Active injector: concurrent sendRawPacket and Close must not race.
+	actCtx, actCancel := context.WithCancel(context.Background())
+	act := &FakeTcpInjector{
+		rawFd:         -1,
+		ctx:           actCtx,
+		cancel:        actCancel,
+		injectorReady: make(chan struct{}),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			_ = act.sendRawPacket(pkt)
+		}
+	}()
+	act.Close()
+	<-done
+
+	// Passive injector: concurrent sendRawPacket and Close must not race.
+	pasCtx, pasCancel := context.WithCancel(context.Background())
+	pas := &passiveFakeTcpInjector{
+		fd:            -1,
+		linkHdr:       make([]byte, ethernetHeaderLen),
+		ctx:           pasCtx,
+		cancel:        pasCancel,
+		injectorReady: make(chan struct{}),
+	}
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		for i := 0; i < 50; i++ {
+			_ = pas.sendRawPacket(pkt)
+		}
+	}()
+	pas.Close()
+	<-done2
 }

@@ -74,6 +74,9 @@ type FakeTcpInjector struct {
 	injectorReady    chan struct{}
 	injectorOpenErr  error
 	closeOnce        sync.Once
+	fdMu             sync.RWMutex
+	closed           bool
+	injectWG         sync.WaitGroup
 }
 
 func NewFakeTcpInjector(interfaceIP string, connectIPv4s []string, connectPort uint16, mode InjectorMode) (TCPInjector, error) {
@@ -243,7 +246,7 @@ func netlinkRecvBufFromSysctl() int {
 	if !ok {
 		return desiredNetlinkRcvBuf
 	}
-	if int(max) < desiredNetlinkRcvBuf {
+	if uint64(max) < uint64(desiredNetlinkRcvBuf) {
 		return int(max)
 	}
 	return desiredNetlinkRcvBuf
@@ -452,12 +455,19 @@ func (f *FakeTcpInjector) WaitInjectorReady() error {
 func (f *FakeTcpInjector) Close() {
 	f.closeOnce.Do(func() {
 		f.cancel()
+		f.fdMu.Lock()
+		f.closed = true
+		f.fdMu.Unlock()
 		if f.nf != nil {
 			f.nf.Close()
 		}
-		if f.rawFd >= 0 {
-			syscall.Close(f.rawFd)
-			f.rawFd = -1
+		f.injectWG.Wait()
+		f.fdMu.Lock()
+		fd := f.rawFd
+		f.rawFd = -1
+		f.fdMu.Unlock()
+		if fd >= 0 {
+			syscall.Close(fd)
 		}
 		f.cleanupIptables()
 		f.cleanupMarkedRoute()
@@ -470,7 +480,14 @@ func (f *FakeTcpInjector) sendRawPacket(rawIP []byte) error {
 		return fmt.Errorf("raw packet has no IPv4 destination")
 	}
 	sa := &syscall.SockaddrInet4{Port: 0, Addr: dstKey}
-	return syscall.Sendto(f.rawFd, rawIP, 0, sa)
+	f.fdMu.RLock()
+	if f.closed || f.rawFd < 0 {
+		f.fdMu.RUnlock()
+		return syscall.EBADF
+	}
+	err := syscall.Sendto(f.rawFd, rawIP, 0, sa)
+	f.fdMu.RUnlock()
+	return err
 }
 
 func (f *FakeTcpInjector) acceptPacket(id uint32) {
@@ -602,14 +619,8 @@ func (f *FakeTcpInjector) onInboundPacketLocked(id uint32, raw []byte, conn *Fak
 		return
 	}
 
-	// CDNs differ on seq/ack fields after the wrong-seq fake; accept a strict match or a peer ACK.
-	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
-		strict := postFakeInboundStrictOK(seqNum, ackNum, conn)
-		if !strict && !postFakeInboundPermissiveOK(flags) {
-			f.onUnexpectedPacketLocked(id, raw, conn,
-				fmt.Sprintf("unexpected inbound after fake seq=%d ack=%d synAck=%d syn=%d strict=%v", seqNum, ackNum, conn.SynAckSeq, conn.SynSeq, strict))
-			return
-		}
+	// CDNs differ on seq/ack fields after the wrong-seq fake; accept any peer ACK-class reply.
+	if postFakeInboundPermissiveOK(flags) && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
 		conn.Monitor = false
 		select {
 		case conn.T2aChan <- "fake_data_ack_recv":
@@ -671,6 +682,14 @@ func (f *FakeTcpInjector) onOutboundPacketLocked(id uint32, raw []byte, conn *Fa
 
 		// Accept the 3rd ACK first, then inject off the nfqueue callback.
 		f.acceptPacket(id)
+		f.fdMu.RLock()
+		if f.closed {
+			f.fdMu.RUnlock()
+			conn.FakeInjectInProgress.Store(false)
+			return
+		}
+		f.injectWG.Add(1)
+		f.fdMu.RUnlock()
 		go f.runFakeInjection(rawCopy, conn)
 		return
 	}
@@ -681,7 +700,11 @@ func (f *FakeTcpInjector) onOutboundPacketLocked(id uint32, raw []byte, conn *Fa
 // runFakeInjection injects the fake ClientHello via raw socket on a dedicated goroutine.
 // It does not hold conn.Mu during inject/sleep so nfqueue can still process inbound ACKs (FakeInjectInProgress path).
 func (f *FakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInjectiveConnection) {
+	defer f.injectWG.Done()
 	defer conn.FakeInjectInProgress.Store(false)
+	shouldContinue := func() bool {
+		return f.ctx.Err() == nil && conn.IsMonitoring()
+	}
 
 	conn.Mu.Lock()
 	if !conn.Monitor {
@@ -708,10 +731,10 @@ func (f *FakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInjectiveCo
 	}
 	var identCounter uint16
 	for i := 0; i < repeat; i++ {
-		if !conn.IsMonitoring() {
+		if !shouldContinue() {
 			return
 		}
-		if err := injectWrongSeqClientHello(f.nicMTU, rawCopy, conn, &identCounter, conn.IsMonitoring, f.sendRawPacket); err != nil {
+		if err := injectWrongSeqClientHello(f.nicMTU, rawCopy, conn, &identCounter, shouldContinue, f.sendRawPacket); err != nil {
 			if err == errInjectionCanceled {
 				return
 			}
@@ -723,12 +746,12 @@ func (f *FakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInjectiveCo
 		}
 		log.Printf("injector: fake ClientHello sent (%d/%d, %d bytes, %d segment(s))",
 			i+1, repeat, total, segPerInject)
-		if i+1 < repeat && conn.FakeDelay > 0 && !sleepWhileContinue(jitterDuration(conn.FakeDelay), conn.IsMonitoring) {
+		if i+1 < repeat && conn.FakeDelay > 0 && !sleepWhileContinue(jitterDuration(conn.FakeDelay), shouldContinue) {
 			return
 		}
 	}
-	if conn.FakeRST && conn.IsMonitoring() {
-		if err := injectFakeRST(rawCopy, conn, &identCounter, conn.IsMonitoring, f.sendRawPacket); err != nil {
+	if conn.FakeRST && shouldContinue() {
+		if err := injectFakeRST(rawCopy, conn, &identCounter, shouldContinue, f.sendRawPacket); err != nil {
 			if err == errInjectionCanceled {
 				return
 			}

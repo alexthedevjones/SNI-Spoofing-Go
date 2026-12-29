@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -54,8 +55,9 @@ func usage() {
 	fmt.Fprintf(w, "  -test-requests <n>         keep-alive HTTP requests per passing -test case (default 3)\n")
 	fmt.Fprintf(w, "  -skip-preflight            skip preflight IP check in -test\n")
 	fmt.Fprintf(w, "  -fake-sni <hostname>       SNI in the injected ClientHello (comma-separated list supported; required for IPv4/-connect-file)\n")
+	fmt.Fprintf(w, "  -injector <mode>           injector backend: active or passive (default: platform)\n")
 	fmt.Fprintf(w, "  -fake-repeat <n>           fake ClientHello injections before real traffic (default 1)\n")
-	fmt.Fprintf(w, "  -fake-delay                delay after fake injection (default 2ms)\n")
+	fmt.Fprintf(w, "  -fake-delay <d>            delay after fake injection (default 2ms)\n")
 	fmt.Fprintf(w, "  -fake-ttl <n>              fixed IPv4 TTL for fake packets (0 = OS default)\n")
 	fmt.Fprintf(w, "  -fake-auto-ttl <n>         set fake packet TTL to inferred hop count minus n (0 = off)\n")
 	fmt.Fprintf(w, "  -fake-bad-checksum         corrupt TCP checksum on fake packets\n")
@@ -65,11 +67,11 @@ func usage() {
 	fmt.Fprintf(w, "  -fake-rst                  send invalidated fake RST after fake ClientHello (requires at least one invalidation flag)\n")
 	fmt.Fprintf(w, "  -fake-rst-repeat <n>       number of fake RST packets when -fake-rst is set (default 1)\n")
 	fmt.Fprintf(w, "  -wrong-seq-offset <n>      extra negative TCP sequence offset on fake packets (default 0)\n")
-	fmt.Fprintf(w, "  -ack-timeout               max wait for server ACK after fake injection (default 2s)\n")
+	fmt.Fprintf(w, "  -ack-timeout <d>           max wait for server ACK after fake injection (default 2s)\n")
 	fmt.Fprintf(w, "  -utls <name>               TLS fingerprint (default: firefox); use \"none\" for legacy template; list below\n")
 	fmt.Fprintf(w, "  -enable-fragment           fragment real ClientHello across TCP writes; also handles TLS 1.3 HRR CH2 (default false)\n")
 	fmt.Fprintf(w, "  -split-tls-record          split real ClientHello into multiple TLS records at SNI; also handles TLS 1.3 HRR CH2 (default false)\n")
-	fmt.Fprintf(w, "  -fragment-delay            delay between real ClientHello fragments (default 20ms)\n")
+	fmt.Fprintf(w, "  -fragment-delay <d>        delay between real ClientHello fragments (default 20ms)\n")
 	fmt.Fprintf(w, "  -sni-chunk                 max SNI bytes per fragment write after prefix (default 3; 0 = whole name)\n")
 	fmt.Fprintf(w, "  -auto-switch               enable active periodic probes + spoof-verified IP switching across multi-IP pools\n")
 	fmt.Fprintf(w, "  -switch-probe-sni <host>   target SNI used by -auto-switch probes to verify real DPI bypass\n")
@@ -87,10 +89,27 @@ func usage() {
 	flag.PrintDefaults()
 }
 
+func hasHelpFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "-h" || a == "-help" || a == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
 func main() {
-	fileOpts, configPath, err := loadInitialFileOptions(os.Args[1:])
-	if err != nil {
-		log.Fatal("Invalid config file: ", err)
+	var fileOpts config.FileOptions
+	var configPath string
+	if !hasHelpFlag(os.Args[1:]) {
+		var err error
+		fileOpts, configPath, err = loadInitialFileOptions(os.Args[1:])
+		if err != nil {
+			log.Fatal("Invalid config file: ", err)
+		}
 	}
 
 	flag.Usage = usage
@@ -329,17 +348,17 @@ func main() {
 	}
 
 	opts := proxy.Options{
-		FakeRepeat:      fakeRepeat,
-		FakeDelay:       fakeDelay,
-		EnableFragment:  enableFragment,
-		SplitTLSRecord:  splitTLSRecord,
-		FragmentDelay:   fragmentDelay,
-		SNIChunk:        sniChunk,
-		AckTimeout:      ackTimeout,
-		Injector:        injector,
-		FakeTTL:         fakeTTL,
-		FakeAutoTTL:     fakeAutoTTL,
-		FakeBadChecksum: fakeBadChecksum,
+		FakeRepeat:          fakeRepeat,
+		FakeDelay:           fakeDelay,
+		EnableFragment:      enableFragment,
+		SplitTLSRecord:      splitTLSRecord,
+		FragmentDelay:       fragmentDelay,
+		SNIChunk:            sniChunk,
+		AckTimeout:          ackTimeout,
+		Injector:            injector,
+		FakeTTL:             fakeTTL,
+		FakeAutoTTL:         fakeAutoTTL,
+		FakeBadChecksum:     fakeBadChecksum,
 		FakeBadTS:           fakeBadTS,
 		FakeMD5Sig:          fakeMD5Sig,
 		FakeNoAck:           fakeNoAck,
@@ -469,6 +488,9 @@ func runMethodMatrixCLI(cfg *config.Config, injector injection.InjectorMode, ext
 }
 
 func waitForExitKey() {
+	if runtime.GOOS != "windows" {
+		return
+	}
 	fmt.Fprint(os.Stderr, "\nPress Enter to exit...")
 	_, _ = bufio.NewReader(os.Stdin).ReadBytes('\n')
 	fmt.Fprintln(os.Stderr)

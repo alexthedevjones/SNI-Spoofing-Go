@@ -91,7 +91,7 @@ func TestSplitTLSRecordAndRandomSNI(t *testing.T) {
 	}
 
 	// TLS record-layer split: 3 well-sized records, no 1-byte records.
-	recs, ok := SplitTLSRecord(rec, 3, true)
+	recs, ok := SplitTLSRecord(rec, true)
 	if !ok || len(recs) != 3 {
 		t.Fatalf("SplitTLSRecord returned ok=%v len=%d, want 3", ok, len(recs))
 	}

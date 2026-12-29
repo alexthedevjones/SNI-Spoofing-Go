@@ -123,8 +123,12 @@ func (f *passiveWinDivertInjector) RegisterConn(conn *FakeInjectiveConnection) {
 }
 
 func (f *passiveWinDivertInjector) UnregisterConn(conn *FakeInjectiveConnection) {
-	f.Connections.CompareAndDelete(conn.ID, conn)
-	f.byLocalPort.CompareAndDelete(conn.SrcPort, conn)
+	conn.Mu.Lock()
+	id := conn.ID
+	port := conn.SrcPort
+	conn.Mu.Unlock()
+	f.Connections.CompareAndDelete(id, conn)
+	f.byLocalPort.CompareAndDelete(port, conn)
 }
 
 func (f *passiveWinDivertInjector) sendPacket(raw []byte) error {
@@ -268,12 +272,7 @@ func (f *passiveWinDivertInjector) onInboundPacket(raw []byte, conn *FakeInjecti
 		return
 	}
 
-	if flags.ACK && !flags.SYN && !flags.RST && !flags.FIN && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
-		strict := postFakeInboundStrictOK(seqNum, ackNum, conn)
-		if !strict && !postFakeInboundPermissiveOK(flags) {
-			f.onUnexpectedPacket(raw, conn, fmt.Sprintf("unexpected inbound after fake seq=%d ack=%d synAck=%d syn=%d strict=%v", seqNum, ackNum, conn.SynAckSeq, conn.SynSeq, strict))
-			return
-		}
+	if postFakeInboundPermissiveOK(flags) && conn.FakeSent.Load() && conn.SynAckSeq != -1 {
 		conn.Monitor = false
 		select {
 		case conn.T2aChan <- "fake_data_ack_recv":

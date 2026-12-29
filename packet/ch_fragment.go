@@ -227,7 +227,7 @@ func splitClientHelloRecord(record []byte, sniChunkBytes int, randomize bool) []
 // first half of SNI, and remainder), so DPI that only inspects the first TLS
 // record cannot see the SNI while avoiding 1-byte TLS record floods that strict
 // TLS servers reject or throttle.
-func SplitTLSRecord(record []byte, sniChunkBytes int, randomize bool) ([][]byte, bool) {
+func SplitTLSRecord(record []byte, randomize bool) ([][]byte, bool) {
 	if len(record) < 6 || record[0] != 22 {
 		return [][]byte{record}, false
 	}

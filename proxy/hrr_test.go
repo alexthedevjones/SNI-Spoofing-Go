@@ -325,3 +325,52 @@ func TestRelayWithOptionalHRR_EarlyServerEOFAfterHRRDoesNotHang(t *testing.T) {
 		t.Fatalf("expected onHandshakeResult(false), got called=%v ok=%v", gotResult, resultVal)
 	}
 }
+
+func TestRelayWithOptionalHRR_EmptyEOFFailsHandshake(t *testing.T) {
+	clientA, clientB := net.Pipe()
+	serverA, serverB := net.Pipe()
+	defer clientA.Close()
+	defer clientB.Close()
+	defer serverA.Close()
+
+	// Upstream immediately closes without sending ServerHello (simulated DPI drop/reset).
+	_ = serverB.Close()
+
+	var gotResult bool
+	var resultVal bool
+	relayWithOptionalHRR(clientB, serverA, true, Options{Quiet: true}, nil, func(ok bool) {
+		gotResult = true
+		resultVal = ok
+	})
+	if !gotResult || resultVal {
+		t.Fatalf("gotResult=%v resultVal=%v, want gotResult=true resultVal=false", gotResult, resultVal)
+	}
+}
+
+func TestRelayWithOptionalHRR_TLSAlertDoesNotRecordSuccess(t *testing.T) {
+	clientA, clientB := net.Pipe()
+	serverA, serverB := net.Pipe()
+	defer clientA.Close()
+	defer clientB.Close()
+	defer serverA.Close()
+	defer serverB.Close()
+
+	// Upstream sends a TLS Alert record (ContentType=21) and closes.
+	go func() {
+		_, _ = serverB.Write([]byte{21, 3, 3, 0, 2, 2, 40})
+		_ = serverB.Close()
+	}()
+	go func() {
+		buf := make([]byte, 32)
+		_, _ = clientA.Read(buf)
+		_ = clientA.Close()
+	}()
+
+	var called bool
+	relayWithOptionalHRR(clientB, serverA, true, Options{Quiet: true}, nil, func(ok bool) {
+		called = true
+	})
+	if called {
+		t.Fatal("TLS Alert should not invoke onHandshakeResult(true)")
+	}
+}

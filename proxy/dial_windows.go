@@ -127,6 +127,10 @@ func dialOutgoing(
 		fakeInjector.UnregisterConn(conn)
 		return nil, nil, 0, e
 	}
+	if tc, ok := outgoingSock.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(11 * time.Second)
+	}
 
 	return outgoingSock, conn, srcPort, nil
 }

@@ -123,7 +123,7 @@ jobs:
             make_target: gui-windows-arm64
             asset_target: gui-asset-windows-arm64
           - target: darwin-universal
-            runner: macos-latest
+            runner: macos-15-intel
             make_target: gui-darwin-universal
             asset_target: gui-asset-darwin-universal
     defaults:

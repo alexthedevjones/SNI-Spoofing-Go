@@ -43,11 +43,13 @@ type FakeInjectiveConnection struct {
 	FakeAutoTTL     int
 	FakeBadChecksum bool
 	FakeBadTS       bool
+	FakeMD5Sig      bool
 	WrongSeqOffset  uint32
 
 	// FakeInjectInProgress is set while wrong-seq fake ClientHello is being sent (async off the nfqueue/WinDivert recv path).
 	FakeInjectInProgress atomic.Bool
 	PostFakeAckObserved  atomic.Bool
+	MD5SigSkipped        atomic.Bool
 }
 
 func NewFakeInjectiveConnection(
@@ -96,7 +98,7 @@ func (conn *FakeInjectiveConnection) IsMonitoring() bool {
 // destination server from receiving or ACKing the fake ClientHello.
 // FakeBadTS is excluded because RFC 7323 PAWS still elicits a duplicate ACK.
 func (conn *FakeInjectiveConnection) ExpectsNoServerAck() bool {
-	return conn.FakeTTL > 0 || conn.FakeAutoTTL > 0 || conn.FakeBadChecksum
+	return conn.FakeTTL > 0 || conn.FakeAutoTTL > 0 || conn.FakeBadChecksum || (conn.FakeMD5Sig && !conn.MD5SigSkipped.Load())
 }
 
 // MarkFakeSent records completion of fake injection under conn.Mu to avoid

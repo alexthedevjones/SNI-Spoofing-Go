@@ -2,6 +2,7 @@
 package packet
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -266,6 +267,61 @@ func CorruptTCPChecksum(raw []byte) {
 	}
 	raw[ipHdrLen+16] ^= 0xff
 	raw[ipHdrLen+17] ^= 0xff
+}
+
+// AppendTCPMD5Option appends a 20-byte padded RFC 2385 TCP MD5 Signature option
+// (NOP, NOP, Kind=19, Len=18, 16-byte random digest) to the TCP header of raw.
+// Returns (raw, false) unchanged if the TCP header would exceed the 60-byte limit.
+func AppendTCPMD5Option(raw []byte) ([]byte, bool) {
+	ipHdrLen := IPHeaderLen(raw)
+	tcpHdrLen := TCPDataOffset(raw)
+	if ipHdrLen < 20 || tcpHdrLen < 20 || len(raw) < ipHdrLen+tcpHdrLen {
+		return raw, false
+	}
+	const md5OptLen = 20
+	newTCPHdrLen := tcpHdrLen + md5OptLen
+	if newTCPHdrLen > 60 || len(raw)+md5OptLen > 65535 {
+		return raw, false
+	}
+	hdrEnd := ipHdrLen + tcpHdrLen
+	out := make([]byte, len(raw)+md5OptLen)
+	copy(out[:hdrEnd], raw[:hdrEnd])
+	// Replace any existing EOOL (0x00) and trailing padding with NOP (0x01)
+	// so RFC-compliant TCP option parsers reach the appended MD5 option.
+	for p := ipHdrLen + 20; p < hdrEnd; {
+		kind := out[p]
+		if kind == 0 {
+			for q := p; q < hdrEnd; q++ {
+				out[q] = 1
+			}
+			break
+		}
+		if kind == 1 {
+			p++
+			continue
+		}
+		if p+1 >= hdrEnd {
+			break
+		}
+		optLen := int(out[p+1])
+		if optLen < 2 || p+optLen > hdrEnd {
+			break
+		}
+		p += optLen
+	}
+	out[hdrEnd] = 1    // NOP
+	out[hdrEnd+1] = 1  // NOP
+	out[hdrEnd+2] = 19 // TCP MD5 Signature option kind
+	out[hdrEnd+3] = 18 // option length
+	if _, err := rand.Read(out[hdrEnd+4 : hdrEnd+md5OptLen]); err != nil {
+		return raw, false
+	}
+	copy(out[hdrEnd+md5OptLen:], raw[hdrEnd:])
+	out[ipHdrLen+12] = byte((newTCPHdrLen/4)<<4) | (out[ipHdrLen+12] & 0x0f)
+	if IPVersion(out) == 4 {
+		SetIPv4TotalLen(out, uint16(len(out)))
+	}
+	return out, true
 }
 
 func TCPPayload(raw []byte) []byte {

@@ -3,8 +3,10 @@
 package injection
 
 import (
+	crand "crypto/rand"
 	"errors"
 	"fmt"
+	"log"
 	"math/rand/v2"
 	"time"
 
@@ -36,6 +38,16 @@ func injectWrongSeqClientHello(nicMTU int, template []byte, conn *FakeInjectiveC
 		baseIdent = packet.IPv4Ident(template)
 	}
 
+	md5DigestOff := -1
+	if conn.FakeMD5Sig {
+		if withMD5, ok := packet.AppendTCPMD5Option(template); ok {
+			template = withMD5
+			md5DigestOff = packet.IPHeaderLen(template) + packet.TCPDataOffset(template) - 16
+		} else if conn.MD5SigSkipped.CompareAndSwap(false, true) {
+			log.Printf("warn: -fake-md5sig skipped: TCP header (%d bytes) leaves no room for 20-byte MD5 option", packet.TCPDataOffset(template))
+		}
+	}
+
 	mss := segmentMSS(nicMTU, template)
 	for off := 0; off < total; off += mss {
 		if shouldContinue != nil && !shouldContinue() {
@@ -51,6 +63,9 @@ func injectWrongSeqClientHello(nicMTU int, template []byte, conn *FakeInjectiveC
 		pkt := packet.SetTCPPayload(template, chunk)
 		if pkt == nil {
 			return fmt.Errorf("SetTCPPayload: invalid TCP/IP packet")
+		}
+		if md5DigestOff >= 0 && off > 0 && md5DigestOff+16 <= len(pkt) {
+			_, _ = crand.Read(pkt[md5DigestOff : md5DigestOff+16])
 		}
 		packet.SetTCPSeqNum(pkt, baseWrongSeq+uint32(off))
 		packet.SetTCPFlag(pkt, "psh", isLast)

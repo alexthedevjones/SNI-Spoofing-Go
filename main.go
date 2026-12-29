@@ -56,6 +56,7 @@ func usage() {
 	fmt.Fprintf(w, "  -fake-auto-ttl <n>         set fake packet TTL to inferred hop count minus n (0 = off)\n")
 	fmt.Fprintf(w, "  -fake-bad-checksum         corrupt TCP checksum on fake packets\n")
 	fmt.Fprintf(w, "  -fake-bad-ts               corrupt TCP timestamp option on fake packets\n")
+	fmt.Fprintf(w, "  -fake-md5sig               append fake RFC 2385 TCP MD5 signature option to fake packets\n")
 	fmt.Fprintf(w, "  -wrong-seq-offset <n>      extra negative TCP sequence offset on fake packets (default 0)\n")
 	fmt.Fprintf(w, "  -ack-timeout               max wait for server ACK after fake injection (default 2s)\n")
 	fmt.Fprintf(w, "  -utls <name>               TLS fingerprint (default: firefox); use \"none\" for legacy template; list below\n")
@@ -95,7 +96,7 @@ func main() {
 	var ackTimeout time.Duration
 	var fakeDelay time.Duration
 	var fakeTTL, fakeAutoTTL int
-	var fakeBadChecksum, fakeBadTS bool
+	var fakeBadChecksum, fakeBadTS, fakeMD5Sig bool
 	var wrongSeqOffset uint64
 	var optConnectFile string
 	var optConnectPort int
@@ -122,6 +123,9 @@ func main() {
 	}
 	if fileOpts.Has("fake-bad-ts") {
 		fakeBadTS = fileOpts.FakeBadTS
+	}
+	if fileOpts.Has("fake-md5sig") {
+		fakeMD5Sig = fileOpts.FakeMD5Sig
 	}
 	if fileOpts.Has("wrong-seq-offset") {
 		wrongSeqOffset = uint64(fileOpts.WrongSeqOffset)
@@ -159,6 +163,7 @@ func main() {
 	flag.IntVar(&fakeAutoTTL, "fake-auto-ttl", fakeAutoTTL, "auto IPv4 TTL delta subtracted from inferred hop count (0 = off)")
 	flag.BoolVar(&fakeBadChecksum, "fake-bad-checksum", fakeBadChecksum, "corrupt TCP checksum on fake packets")
 	flag.BoolVar(&fakeBadTS, "fake-bad-ts", fakeBadTS, "corrupt TCP timestamp option on fake packets")
+	flag.BoolVar(&fakeMD5Sig, "fake-md5sig", fakeMD5Sig, "append fake RFC 2385 TCP MD5 signature option to fake packets")
 	flag.Uint64Var(&wrongSeqOffset, "wrong-seq-offset", wrongSeqOffset, "extra negative TCP sequence offset on fake packets")
 	flag.StringVar(&optUTLS, "utls", optUTLS, "TLS fingerprint preset (see usage above; e.g. chrome_120, firefox, none)")
 	flag.BoolVar(&enableFragment, "enable-fragment", enableFragment, "after fake SNI, read real ClientHello: send prefix, then SNI chunks, then suffix")
@@ -302,6 +307,7 @@ func main() {
 		FakeAutoTTL:     fakeAutoTTL,
 		FakeBadChecksum: fakeBadChecksum,
 		FakeBadTS:           fakeBadTS,
+		FakeMD5Sig:          fakeMD5Sig,
 		WrongSeqOffset:      uint32(wrongSeqOffset),
 		AutoSwitch:          autoSwitch,
 		SwitchProbeSNI:      switchProbeSNI,

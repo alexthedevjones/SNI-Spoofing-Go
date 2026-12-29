@@ -52,6 +52,7 @@ type Options struct {
 	FakeAutoTTL     int
 	FakeBadChecksum bool
 	FakeBadTS       bool
+	FakeMD5Sig      bool
 	WrongSeqOffset  uint32
 
 	// Multi-IP active health probing (opt-in; passive failover is automatic
@@ -243,6 +244,7 @@ func newFakeConn(
 	conn.FakeAutoTTL = opts.FakeAutoTTL
 	conn.FakeBadChecksum = opts.FakeBadChecksum
 	conn.FakeBadTS = opts.FakeBadTS
+	conn.FakeMD5Sig = opts.FakeMD5Sig
 	conn.WrongSeqOffset = opts.WrongSeqOffset
 	return conn
 }
@@ -453,14 +455,56 @@ func handleConnection(
 			return
 		}
 	}
+	var onResult func(ok bool)
 	if switcher != nil {
-		switcher.RecordSuccess(usedIP)
+		onResult = func(ok bool) {
+			if ok {
+				switcher.RecordSuccess(usedIP)
+			} else {
+				switcher.RecordFailure(usedIP)
+			}
+		}
+	}
+
+	relayWithOptionalHRR(incomingSock, outgoingSock, needFragment, opts, logger, onResult)
+}
+
+func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, opts Options, logger *log.Logger, onHandshakeResult func(ok bool)) {
+	var isHRR bool
+	if checkHRR {
+		prefix := peekServerHelloPrefix(outgoingSock, firstClientHelloTimeout)
+		if len(prefix) > 0 {
+			_ = incomingSock.SetWriteDeadline(time.Now().Add(firstClientHelloTimeout))
+			_, werr := incomingSock.Write(prefix)
+			_ = incomingSock.SetWriteDeadline(time.Time{})
+			if werr != nil {
+				return
+			}
+			isHRR = packet.IsHelloRetryRequest(prefix)
+		}
+	}
+	if !isHRR && onHandshakeResult != nil {
+		onHandshakeResult(true)
 	}
 
 	type halfCloser interface{ CloseWrite() error }
+	var serverDone atomic.Bool
 	done := make(chan struct{}, 2)
 	go func() {
 		defer func() { done <- struct{}{} }()
+		if isHRR {
+			ok := forwardHRRClientHello2(incomingSock, outgoingSock, &serverDone, opts, logger)
+			if onHandshakeResult != nil {
+				onHandshakeResult(ok)
+			}
+			if !ok {
+				if hc, ok := outgoingSock.(halfCloser); ok {
+					_ = hc.CloseWrite()
+				}
+				_ = outgoingSock.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
+				return
+			}
+		}
 		relay(outgoingSock, incomingSock)
 		if hc, ok := outgoingSock.(halfCloser); ok {
 			_ = hc.CloseWrite()
@@ -470,6 +514,7 @@ func handleConnection(
 	go func() {
 		defer func() { done <- struct{}{} }()
 		relay(incomingSock, outgoingSock)
+		serverDone.Store(true)
 		if hc, ok := incomingSock.(halfCloser); ok {
 			_ = hc.CloseWrite()
 		}
@@ -478,6 +523,81 @@ func handleConnection(
 
 	<-done
 	<-done
+}
+
+// peekServerHelloPrefix reads up to 43 initial bytes from the server so we can
+// detect a TLS 1.3 HelloRetryRequest without stalling non-TLS or short records.
+func peekServerHelloPrefix(outgoingSock net.Conn, timeout time.Duration) []byte {
+	const hrrHeaderLen = 43
+	buf := make([]byte, hrrHeaderLen)
+	_ = outgoingSock.SetReadDeadline(time.Now().Add(timeout))
+	defer func() { _ = outgoingSock.SetReadDeadline(time.Time{}) }()
+
+	n := 0
+	for n < hrrHeaderLen {
+		k, err := outgoingSock.Read(buf[n:])
+		if k > 0 {
+			n += k
+			if buf[0] != 22 {
+				break
+			}
+			if n >= 6 && buf[5] != 2 {
+				break
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return buf[:n]
+}
+
+// forwardHRRClientHello2 reads the client's post-HRR TLS record(s): an optional
+// ChangeCipherSpec (forwarded verbatim) followed by ClientHello #2 (sent through
+// writeFragmentedClientHello with the active fragmentation/record-split options).
+// Returns true if normal relay should continue afterwards.
+func forwardHRRClientHello2(incomingSock, outgoingSock net.Conn, serverDone *atomic.Bool, opts Options, logger *log.Logger) bool {
+	_ = incomingSock.SetReadDeadline(time.Now().Add(firstClientHelloTimeout))
+	defer func() {
+		if serverDone != nil && serverDone.Load() {
+			_ = incomingSock.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
+			return
+		}
+		_ = incomingSock.SetReadDeadline(time.Time{})
+	}()
+
+	seenCCS := false
+	for i := 0; i < 2; i++ {
+		rec, err := packet.ReadTLSRecord(incomingSock)
+		if err != nil {
+			return false
+		}
+		if rec[0] == 20 && !seenCCS {
+			seenCCS = true
+			_ = outgoingSock.SetWriteDeadline(time.Now().Add(firstClientHelloTimeout))
+			_, werr := outgoingSock.Write(rec)
+			_ = outgoingSock.SetWriteDeadline(time.Time{})
+			if werr != nil {
+				return false
+			}
+			continue
+		}
+		if rec[0] == 22 && len(rec) >= 6 && rec[5] == 1 {
+			if err := writeFragmentedClientHello(outgoingSock, rec, opts.FragmentDelay, opts.SNIChunk, opts.SplitTLSRecord, false, !opts.Quiet, logger); err != nil {
+				if !opts.Quiet {
+					logger.Printf("error: HRR ClientHello #2 fragment: %v", err)
+				}
+				return false
+			}
+			return true
+		}
+		// Non-ClientHello record (e.g. client Alert); forward verbatim and resume relay.
+		_ = outgoingSock.SetWriteDeadline(time.Now().Add(firstClientHelloTimeout))
+		_, werr := outgoingSock.Write(rec)
+		_ = outgoingSock.SetWriteDeadline(time.Time{})
+		return werr == nil
+	}
+	return true
 }
 
 type fakeTemplateEntry struct {
@@ -616,8 +736,8 @@ func writeFragmentedClientHello(outgoing net.Conn, rec []byte, delay time.Durati
 	if logSummary {
 		logger.Printf("fragment (%s): %d write(s), sni-chunk=%d, delay=%v", mode, nonEmptyFragments(frags), sniChunkBytes, delay)
 	}
-	var tcpFrag *net.TCPConn
-	if tc, ok := outgoing.(*net.TCPConn); ok {
+	var tcpFrag interface{ SetNoDelay(bool) error }
+	if tc, ok := outgoing.(interface{ SetNoDelay(bool) error }); ok {
 		tcpFrag = tc
 	}
 	if err := outgoing.SetWriteDeadline(time.Now().Add(firstClientHelloTimeout)); err != nil {

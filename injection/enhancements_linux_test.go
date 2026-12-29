@@ -3,6 +3,7 @@
 package injection
 
 import (
+	"bytes"
 	"encoding/binary"
 	"syscall"
 	"testing"
@@ -145,6 +146,7 @@ func TestMarkFakeSentDecoyAndAckSemantics(t *testing.T) {
 		func(c *FakeInjectiveConnection) { c.FakeAutoTTL = 2 },
 		func(c *FakeInjectiveConnection) { c.FakeTTL = 5 },
 		func(c *FakeInjectiveConnection) { c.FakeBadChecksum = true },
+		func(c *FakeInjectiveConnection) { c.FakeMD5Sig = true },
 		func(c *FakeInjectiveConnection) { c.PostFakeAckObserved.Store(true) },
 	} {
 		c := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, []byte("x"), "wrong_seq", nil, 1, 0, 0)
@@ -260,5 +262,70 @@ func BenchmarkLookupConnQuad(b *testing.B) {
 		if !ok || !out || c != conn {
 			b.Fatal("lookup failed")
 		}
+	}
+}
+
+func TestInjectWrongSeqFakeMD5Sig(t *testing.T) {
+	tpl := make([]byte, 52) // 20B IPv4 + 32B TCP (with TS option)
+	tpl[0] = 0x45
+	binary.BigEndian.PutUint16(tpl[2:4], 52)
+	tpl[8] = 64
+	tpl[9] = 6
+	copy(tpl[12:16], []byte{10, 0, 0, 2})
+	copy(tpl[16:20], []byte{1, 1, 1, 1})
+	binary.BigEndian.PutUint16(tpl[20:22], 40000)
+	binary.BigEndian.PutUint16(tpl[22:24], 443)
+	tpl[32] = 0x80 // 32-byte TCP header
+	tpl[33] = 0x10 // ACK
+	tpl[40], tpl[41], tpl[42], tpl[43] = 1, 1, 8, 10
+
+	payload := make([]byte, 1500) // forces 2 MSS segments at 1500 MTU (MSS = 1500 - 20 - 52 = 1428)
+	conn := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, payload, "wrong_seq", nil, 1, 0, 0)
+	conn.SynSeq = 10_000
+	conn.FakeMD5Sig = true
+
+	var sent [][]byte
+	var identCounter uint16
+	if err := injectWrongSeqClientHello(1500, tpl, conn, &identCounter, nil, func(pkt []byte) error {
+		cp := make([]byte, len(pkt))
+		copy(cp, pkt)
+		sent = append(sent, cp)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(sent) != 2 {
+		t.Fatalf("expected 2 segments, got %d", len(sent))
+	}
+	for i, p := range sent {
+		if len(p) > 1500 {
+			t.Fatalf("segment %d exceeds 1500 MTU: len=%d", i, len(p))
+		}
+		if tcpHdrLen := int(p[32]>>4) * 4; tcpHdrLen != 52 {
+			t.Fatalf("segment %d TCP header len = %d, want 52", i, tcpHdrLen)
+		}
+		if p[52] != 1 || p[53] != 1 || p[54] != 19 || p[55] != 18 {
+			t.Fatalf("segment %d missing MD5 option header: %x", i, p[52:56])
+		}
+	}
+	if bytes.Equal(sent[0][56:72], sent[1][56:72]) {
+		t.Fatal("expected distinct random MD5 digests per MSS segment")
+	}
+
+	// Overflow template (44-byte TCP header -> 64 > 60) sets MD5SigSkipped and restores ACK wait.
+	bigTpl := make([]byte, 64)
+	bigTpl[0] = 0x45
+	binary.BigEndian.PutUint16(bigTpl[2:4], 64)
+	bigTpl[8] = 64
+	bigTpl[9] = 6
+	bigTpl[32] = 0xb0 // 44-byte TCP header
+	bigTpl[33] = 0x10
+	conn2 := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, []byte("hello"), "wrong_seq", nil, 1, 0, 0)
+	conn2.FakeMD5Sig = true
+	if err := injectWrongSeqClientHello(1500, bigTpl, conn2, nil, nil, func([]byte) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !conn2.MD5SigSkipped.Load() || conn2.ExpectsNoServerAck() {
+		t.Fatal("overflowed MD5 option should set MD5SigSkipped and keep ExpectsNoServerAck=false")
 	}
 }

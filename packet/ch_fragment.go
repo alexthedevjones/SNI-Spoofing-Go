@@ -1,6 +1,7 @@
 package packet
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -31,6 +32,44 @@ func ReadFirstTLSRecord(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// ReadTLSRecord reads a single TLS record of any standard content type (20..23).
+func ReadTLSRecord(r io.Reader) ([]byte, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	if hdr[0] < 20 || hdr[0] > 23 {
+		return nil, fmt.Errorf("packet: invalid TLS record content type %d", hdr[0])
+	}
+	n := int(binary.BigEndian.Uint16(hdr[3:5]))
+	if n <= 0 || n > maxTLSPlaintextRecord {
+		return nil, fmt.Errorf("packet: invalid TLS record length %d", n)
+	}
+	out := make([]byte, 5+n)
+	copy(out, hdr[:])
+	if _, err := io.ReadFull(r, out[5:]); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RFC 8446 §4.1.3 magic ServerHello.random identifying a TLS 1.3 HelloRetryRequest.
+var tlsHelloRetryRequestRandom = [32]byte{
+	0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
+	0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+	0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+	0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+}
+
+// IsHelloRetryRequest reports whether raw begins with a TLS 1.3 HelloRetryRequest
+// (Handshake record type 22, ServerHello handshake type 2, RFC 8446 HRR magic random).
+func IsHelloRetryRequest(raw []byte) bool {
+	return len(raw) >= 43 &&
+		raw[0] == 22 &&
+		raw[5] == 2 &&
+		bytes.Equal(raw[11:43], tlsHelloRetryRequestRandom[:])
 }
 
 func sniValueRange(record []byte) (start, end int, ok bool) {

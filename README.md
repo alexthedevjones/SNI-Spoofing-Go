@@ -75,6 +75,7 @@ fake-ttl = 0
 fake-auto-ttl = 0
 fake-bad-checksum = false
 fake-bad-ts = false
+fake-md5sig = false
 wrong-seq-offset = 0
 ```
 
@@ -95,11 +96,12 @@ wrong-seq-offset = 0
 | `-fake-auto-ttl` | `0` | Set fake packet TTL to inferred hop count minus `n` (`0` = off) |
 | `-fake-bad-checksum` | `false` | Corrupt TCP checksum on fake packets |
 | `-fake-bad-ts` | `false` | Corrupt TCP timestamp option on fake packets |
+| `-fake-md5sig` | `false` | Append fake RFC 2385 TCP MD5 signature option to fake packets |
 | `-wrong-seq-offset` | `0` | Extra negative TCP sequence offset on fake packets |
 | `-ack-timeout` | `2s` | Max wait for server response after fake injection |
 | `-utls` | `firefox` | TLS fingerprint preset |
 | `-enable-fragment` | `false` | Split the real ClientHello across TCP writes |
-| `-split-tls-record` | `false` | Split the real ClientHello into multiple TLS records across SNI |
+| `-split-tls-record` | `false` | Split the real ClientHello into multiple TLS records across SNI (also handles TLS 1.3 HelloRetryRequest second ClientHello automatically) |
 | `-fragment-delay` | `20ms` | Delay between fragmented writes |
 | `-sni-chunk` | `3` | Max SNI bytes per fragment write (`0` = whole hostname) |
 | `-auto-switch` | `false` | Enable active periodic health probes and spoof-verified IP switching across multi-IP pools |

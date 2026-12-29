@@ -196,6 +196,14 @@ func (f *FakeTcpInjector) runFakeInjection(rawCopy []byte, addr *godivert.Addres
 		}
 	}
 
+	if conn.FakeRST && conn.IsMonitoring() {
+		if err := injectFakeRST(rawCopy, conn, &identCounter, conn.IsMonitoring, func(pkt []byte) error { return f.sendPacket(pkt, addr) }); err != nil {
+			if err == errInjectionCanceled {
+				return
+			}
+			log.Printf("inject fake RST: %v", err)
+		}
+	}
 	conn.MarkFakeSent()
 }
 

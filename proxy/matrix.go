@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -13,8 +14,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"sni-spoofing-go/config"
@@ -27,35 +31,92 @@ const MethodMatrixCaseDelay = 2 * time.Second
 
 // MatrixCase is one row of the e2e test matrix.
 type MatrixCase struct {
-	UTLS           string `json:"utls"`
-	FakeRepeat     int    `json:"fakeRepeat"`
-	EnableFragment bool   `json:"enableFragment"`
+	UTLS            string `json:"utls"`
+	FakeRepeat      int    `json:"fakeRepeat"`
+	EnableFragment  bool   `json:"enableFragment"`
+	SplitTLSRecord  bool   `json:"splitTlsRecord,omitempty"`
+	FakeMD5Sig      bool   `json:"fakeMd5Sig,omitempty"`
+	FakeBadTS       bool   `json:"fakeBadTs,omitempty"`
+	FakeBadChecksum bool   `json:"fakeBadChecksum,omitempty"`
+	FakeAutoTTL     int    `json:"fakeAutoTtl,omitempty"`
+	FakeNoAck       bool   `json:"fakeNoAck,omitempty"`
+	FakeRST         bool   `json:"fakeRst,omitempty"`
+}
+
+func (c MatrixCase) StrategyLabel() string {
+	var parts []string
+	if c.FakeMD5Sig {
+		parts = append(parts, "md5sig")
+	}
+	if c.FakeBadTS {
+		parts = append(parts, "bad-ts")
+	}
+	if c.FakeBadChecksum {
+		parts = append(parts, "bad-sum")
+	}
+	if c.FakeAutoTTL > 0 {
+		parts = append(parts, fmt.Sprintf("auto-ttl=%d", c.FakeAutoTTL))
+	}
+	if c.FakeNoAck {
+		parts = append(parts, "noack")
+	}
+	if c.FakeRST {
+		parts = append(parts, "rst")
+	}
+	if c.SplitTLSRecord {
+		parts = append(parts, "split-tls")
+	} else if c.EnableFragment {
+		parts = append(parts, "fragment")
+	}
+	if len(parts) == 0 {
+		return "base"
+	}
+	return strings.Join(parts, "+")
 }
 
 func (c MatrixCase) String() string {
-	return fmt.Sprintf("utls=%s repeat=%d fragment=%s", c.UTLS, c.FakeRepeat, FragmentLabel(c.EnableFragment))
+	if !c.SplitTLSRecord && !c.FakeMD5Sig && !c.FakeBadTS && !c.FakeBadChecksum && c.FakeAutoTTL == 0 && !c.FakeNoAck && !c.FakeRST {
+		return fmt.Sprintf("utls=%s repeat=%d fragment=%s", c.UTLS, c.FakeRepeat, FragmentLabel(c.EnableFragment))
+	}
+	return fmt.Sprintf("utls=%s repeat=%d strategy=%s", c.UTLS, c.FakeRepeat, c.StrategyLabel())
 }
 
 func (c MatrixCase) options(injector injection.InjectorMode) Options {
 	return Options{
-		FakeRepeat:     c.FakeRepeat,
-		FakeDelay:      10 * time.Millisecond,
-		EnableFragment: c.EnableFragment,
-		FragmentDelay:  10 * time.Millisecond,
-		SNIChunk:       3,
-		AckTimeout:     3 * time.Second,
-		Quiet:          true,
-		Injector:       injector,
-		Logger:         log.New(io.Discard, "", 0),
+		FakeRepeat:      c.FakeRepeat,
+		FakeDelay:       10 * time.Millisecond,
+		EnableFragment:  c.EnableFragment,
+		SplitTLSRecord:  c.SplitTLSRecord,
+		FragmentDelay:   10 * time.Millisecond,
+		SNIChunk:        3,
+		AckTimeout:      3 * time.Second,
+		Quiet:           true,
+		Injector:        injector,
+		FakeAutoTTL:     c.FakeAutoTTL,
+		FakeBadChecksum: c.FakeBadChecksum,
+		FakeBadTS:       c.FakeBadTS,
+		FakeMD5Sig:      c.FakeMD5Sig,
+		FakeNoAck:       c.FakeNoAck,
+		FakeRST:         c.FakeRST,
+		Logger:          log.New(io.Discard, "", 0),
 	}
 }
 
 // MatrixResult is one row of output: which case ran and whether it passed.
 // Err carries the failure reason on a fail; it's nil on pass.
 type MatrixResult struct {
-	Case MatrixCase
-	Pass bool
-	Err  error
+	Case     MatrixCase
+	Pass     bool
+	Err      error
+	ErrClass string
+	Duration time.Duration
+}
+
+// MatrixRunOptions controls optional behavior in RunMethodMatrixWithOptions.
+type MatrixRunOptions struct {
+	Cases           []MatrixCase
+	StopOnFirstPass bool
+	Requests        int // keep-alive requests per passing case (<=1 runs 1 request)
 }
 
 // MatrixCases returns every test case the matrix will exercise — a cross
@@ -78,6 +139,24 @@ func MatrixCases() []MatrixCase {
 		}
 	}
 	return out
+}
+
+// ExtendedMatrixCases returns a curated tiered list of modern bypass strategies
+// exercising TLS record splitting, fake-md5sig, fake-bad-ts, fake-bad-checksum,
+// fake-auto-ttl, fake-noack, and fake-rst without a full Cartesian explosion.
+func ExtendedMatrixCases() []MatrixCase {
+	return []MatrixCase{
+		{UTLS: "firefox", FakeRepeat: 1, SplitTLSRecord: true},
+		{UTLS: "chrome", FakeRepeat: 1, SplitTLSRecord: true},
+		{UTLS: "firefox", FakeRepeat: 2, SplitTLSRecord: true, FakeMD5Sig: true},
+		{UTLS: "chrome", FakeRepeat: 2, SplitTLSRecord: true, FakeMD5Sig: true, FakeBadTS: true},
+		{UTLS: "firefox", FakeRepeat: 2, SplitTLSRecord: true, FakeMD5Sig: true, FakeRST: true},
+		{UTLS: "chrome", FakeRepeat: 2, SplitTLSRecord: true, FakeBadChecksum: true},
+		{UTLS: "firefox", FakeRepeat: 2, SplitTLSRecord: true, FakeBadChecksum: true, FakeRST: true},
+		{UTLS: "firefox", FakeRepeat: 2, SplitTLSRecord: true, FakeAutoTTL: 2},
+		{UTLS: "firefox", FakeRepeat: 2, SplitTLSRecord: true, FakeBadChecksum: true, FakeNoAck: true, FakeRST: true},
+		{UTLS: "chrome", FakeRepeat: 2, EnableFragment: true, FakeMD5Sig: true, FakeBadTS: true},
+	}
 }
 
 // Preflight is the result of the IP-match preflight check that runs before
@@ -116,6 +195,17 @@ func CheckMethodPreconditions(connectIP, fakeSNI string) Preflight {
 	return out
 }
 
+// RunBaselineCheck runs a direct unspoofed HTTPS check against connectIP:connectPort
+// to report whether the target SNI is already reachable without spoofing.
+func RunBaselineCheck(ctx context.Context, connectIP string, connectPort int) (time.Duration, error) {
+	if connectPort <= 0 {
+		connectPort = 443
+	}
+	start := time.Now()
+	err := fetchE2EDNSJSON(ctx, net.JoinHostPort(connectIP, strconv.Itoa(connectPort)), 1)
+	return time.Since(start), err
+}
+
 // RunMethodMatrix runs every case against the given config and reports a
 // MatrixResult per case. If progress is non-nil it's invoked synchronously
 // once per case, so the CLI can print rows as they complete. If ctx is
@@ -126,7 +216,24 @@ func RunMethodMatrix(
 	injector injection.InjectorMode,
 	progress func(MatrixResult),
 ) ([]MatrixResult, error) {
-	cases := MatrixCases()
+	return RunMethodMatrixWithOptions(ctx, cfg, injector, MatrixRunOptions{}, progress)
+}
+
+func RunMethodMatrixWithOptions(
+	ctx context.Context,
+	cfg *config.Config,
+	injector injection.InjectorMode,
+	runOpts MatrixRunOptions,
+	progress func(MatrixResult),
+) ([]MatrixResult, error) {
+	cases := runOpts.Cases
+	if len(cases) == 0 {
+		cases = MatrixCases()
+	}
+	reqs := runOpts.Requests
+	if reqs < 1 {
+		reqs = 1
+	}
 	results := make([]MatrixResult, 0, len(cases))
 
 	for i, tc := range cases {
@@ -148,15 +255,21 @@ func RunMethodMatrix(
 			}
 		}
 
+		start := time.Now()
 		r := MatrixResult{Case: tc}
-		if err := runMethodE2EQuiet(ctx, &caseCfg, tc.options(injector)); err != nil {
+		if err := runMethodE2EQuiet(ctx, &caseCfg, tc.options(injector), reqs); err != nil {
 			r.Err = err
+			r.ErrClass = ClassifyTestError(err)
 		} else {
 			r.Pass = true
 		}
+		r.Duration = time.Since(start)
 		results = append(results, r)
 		if progress != nil {
 			progress(r)
+		}
+		if runOpts.StopOnFirstPass && r.Pass {
+			break
 		}
 	}
 	return results, nil
@@ -168,7 +281,7 @@ func RunMethodMatrix(
 // the duration of the case so -test output stays a clean table.
 var logOutputMu sync.Mutex
 
-func runMethodE2EQuiet(parent context.Context, cfg *config.Config, opts Options) error {
+func runMethodE2EQuiet(parent context.Context, cfg *config.Config, opts Options, requests int) error {
 	logOutputMu.Lock()
 	prev := log.Writer()
 	log.SetOutput(io.Discard)
@@ -176,10 +289,10 @@ func runMethodE2EQuiet(parent context.Context, cfg *config.Config, opts Options)
 		log.SetOutput(prev)
 		logOutputMu.Unlock()
 	}()
-	return runMethodE2E(parent, cfg, opts)
+	return runMethodE2E(parent, cfg, opts, requests)
 }
 
-func runMethodE2E(parent context.Context, cfg *config.Config, opts Options) error {
+func runMethodE2E(parent context.Context, cfg *config.Config, opts Options, requests int) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
@@ -204,7 +317,7 @@ func runMethodE2E(parent context.Context, cfg *config.Config, opts Options) erro
 		return fmt.Errorf("method test: tunnel start timeout")
 	}
 
-	if err := fetchE2EDNSJSON(ctx, listenAddr); err != nil {
+	if err := fetchE2EDNSJSON(ctx, listenAddr, requests); err != nil {
 		return fmt.Errorf("e2e request failed: %w", err)
 	}
 	cancel()
@@ -279,19 +392,19 @@ func fetchFakeSNITraceIP(connectIP, fakeSNI string) (string, error) {
 }
 
 func fetchArvanTraceIP() (string, error) {
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	dialer := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, networkName, addr string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "tcp4", addr)
 		},
 		TLSClientConfig:       testTLSConfig("arvancloud.ir"),
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
+		TLSHandshakeTimeout:   4 * time.Second,
+		ResponseHeaderTimeout: 4 * time.Second,
 		ForceAttemptHTTP2:     false,
 	}
 	defer transport.CloseIdleConnections()
 
-	client := &http.Client{Transport: transport, Timeout: 20 * time.Second}
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, "https://arvancloud.ir", nil)
 	if err != nil {
 		return "", err
@@ -343,42 +456,158 @@ func parseCloudflareTraceIP(body string) (string, error) {
 	return "", fmt.Errorf("trace response has no ip field")
 }
 
-func fetchE2EDNSJSON(ctx context.Context, listenAddr string) error {
+func fetchE2EDNSJSON(ctx context.Context, listenAddr string, requests int) error {
+	if requests < 1 {
+		requests = 1
+	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	var dials atomic.Int32
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, networkName, addr string) (net.Conn, error) {
+			n := dials.Add(1)
+			if requests > 1 && n > 1 {
+				return nil, fmt.Errorf("keep-alive connection dropped (attempted reconnect #%d)", n)
+			}
 			return dialer.DialContext(ctx, "tcp4", listenAddr)
 		},
 		TLSClientConfig:       testTLSConfig("one.one.one.one"),
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 15 * time.Second,
 		ForceAttemptHTTP2:     false,
+		MaxIdleConnsPerHost:   1,
 	}
 	defer transport.CloseIdleConnections()
 
 	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://one.one.one.one/dns-query?name=one.one.one.one&type=A", nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("accept", "application/dns-json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected HTTP status %s", resp.Status)
-	}
-	var payload any
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return fmt.Errorf("invalid JSON payload: %w", err)
+	return doKeepAliveDNSJSON(ctx, client, "https://one.one.one.one/dns-query?name=one.one.one.one&type=A", requests)
+}
+
+func doKeepAliveDNSJSON(ctx context.Context, client *http.Client, url string, requests int) error {
+	for i := 0; i < requests; i++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("accept", "application/dns-json")
+		resp, err := client.Do(req)
+		if err != nil {
+			if i > 0 {
+				return fmt.Errorf("keep-alive request %d/%d: %w", i+1, requests, err)
+			}
+			return err
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			if i > 0 {
+				return fmt.Errorf("keep-alive request %d/%d: %w", i+1, requests, readErr)
+			}
+			return readErr
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("unexpected HTTP status %s", resp.Status)
+		}
+		var payload any
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return fmt.Errorf("invalid JSON payload: %w", err)
+		}
 	}
 	return nil
+}
+
+// ClassifyTestError maps a -test error into a compact diagnostic category.
+func ClassifyTestError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return "reset"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "timeout"), strings.Contains(msg, "deadline exceeded"):
+		return "timeout"
+	case strings.Contains(msg, "connection reset"), strings.Contains(msg, "forcibly closed"), strings.Contains(msg, "eof"), strings.Contains(msg, "broken pipe"), strings.Contains(msg, "keep-alive connection dropped"):
+		return "reset"
+	case strings.Contains(msg, "tls:"), strings.Contains(msg, "x509:"), strings.Contains(msg, "handshake"):
+		return "tls"
+	case strings.Contains(msg, "http status"), strings.Contains(msg, "invalid json"):
+		return "http"
+	default:
+		return "error"
+	}
+}
+
+// FormatRecommendedCLI returns a copy-paste CLI flag summary for a passing MatrixCase.
+func FormatRecommendedCLI(exe string, cfg *config.Config, injector injection.InjectorMode, tc MatrixCase) string {
+	var b strings.Builder
+	if strings.ContainsAny(exe, " \t") {
+		exe = strconv.Quote(exe)
+	}
+	fmt.Fprintf(&b, "%s -listen 127.0.0.1:40443 -connect %s:%d -fake-sni %s -injector %s -utls %s -fake-repeat %d",
+		exe, cfg.ConnectIP, cfg.ConnectPort, cfg.FakeSNI, injector, tc.UTLS, tc.FakeRepeat)
+	if tc.FakeMD5Sig {
+		b.WriteString(" -fake-md5sig")
+	}
+	if tc.FakeBadTS {
+		b.WriteString(" -fake-bad-ts")
+	}
+	if tc.FakeBadChecksum {
+		b.WriteString(" -fake-bad-checksum")
+	}
+	if tc.FakeAutoTTL > 0 {
+		fmt.Fprintf(&b, " -fake-auto-ttl %d", tc.FakeAutoTTL)
+	}
+	if tc.FakeNoAck {
+		b.WriteString(" -fake-noack")
+	}
+	if tc.FakeRST {
+		b.WriteString(" -fake-rst")
+	}
+	if tc.SplitTLSRecord {
+		b.WriteString(" -split-tls-record")
+	} else if tc.EnableFragment {
+		b.WriteString(" -enable-fragment")
+	}
+	return b.String()
+}
+
+// FormatRecommendedINI returns a copy-paste config.ini snippet for a passing MatrixCase.
+func FormatRecommendedINI(cfg *config.Config, injector injection.InjectorMode, tc MatrixCase) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "listen = 127.0.0.1:40443\nconnect = %s:%d\nfake-sni = %s\ninjector = %s\nutls = %s\nfake-repeat = %d\n",
+		cfg.ConnectIP, cfg.ConnectPort, cfg.FakeSNI, injector, tc.UTLS, tc.FakeRepeat)
+	if tc.FakeMD5Sig {
+		b.WriteString("fake-md5sig = true\n")
+	}
+	if tc.FakeBadTS {
+		b.WriteString("fake-bad-ts = true\n")
+	}
+	if tc.FakeBadChecksum {
+		b.WriteString("fake-bad-checksum = true\n")
+	}
+	if tc.FakeAutoTTL > 0 {
+		fmt.Fprintf(&b, "fake-auto-ttl = %d\n", tc.FakeAutoTTL)
+	}
+	if tc.FakeNoAck {
+		b.WriteString("fake-noack = true\n")
+	}
+	if tc.FakeRST {
+		b.WriteString("fake-rst = true\n")
+	}
+	if tc.SplitTLSRecord {
+		b.WriteString("split-tls-record = true\n")
+	} else if tc.EnableFragment {
+		b.WriteString("enable-fragment = true\n")
+	}
+	return b.String()
 }
 
 var (

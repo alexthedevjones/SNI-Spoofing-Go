@@ -29,6 +29,9 @@ type FileOptions struct {
 	FakeBadChecksum     bool
 	FakeBadTS           bool
 	FakeMD5Sig          bool
+	FakeNoAck           bool
+	FakeRST             bool
+	FakeRSTRepeat       int
 	WrongSeqOffset      uint32
 	AutoSwitch          bool
 	SwitchProbeSNI      string
@@ -192,6 +195,24 @@ func setFileOption(opts *FileOptions, key, val string) error {
 			return fmt.Errorf("fake-md5sig: %w", err)
 		}
 		opts.FakeMD5Sig = b
+	case "fake-noack":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return fmt.Errorf("fake-noack: %w", err)
+		}
+		opts.FakeNoAck = b
+	case "fake-rst":
+		b, err := parseConfigBool(val)
+		if err != nil {
+			return fmt.Errorf("fake-rst: %w", err)
+		}
+		opts.FakeRST = b
+	case "fake-rst-repeat":
+		n, err := strconv.Atoi(val)
+		if err != nil {
+			return fmt.Errorf("fake-rst-repeat: %w", err)
+		}
+		opts.FakeRSTRepeat = n
 	case "wrong-seq-offset":
 		n, err := strconv.ParseUint(val, 10, 32)
 		if err != nil {

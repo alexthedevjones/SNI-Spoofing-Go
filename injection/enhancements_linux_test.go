@@ -147,6 +147,7 @@ func TestMarkFakeSentDecoyAndAckSemantics(t *testing.T) {
 		func(c *FakeInjectiveConnection) { c.FakeTTL = 5 },
 		func(c *FakeInjectiveConnection) { c.FakeBadChecksum = true },
 		func(c *FakeInjectiveConnection) { c.FakeMD5Sig = true },
+		func(c *FakeInjectiveConnection) { c.FakeNoAck = true },
 		func(c *FakeInjectiveConnection) { c.PostFakeAckObserved.Store(true) },
 	} {
 		c := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, []byte("x"), "wrong_seq", nil, 1, 0, 0)
@@ -327,5 +328,138 @@ func TestInjectWrongSeqFakeMD5Sig(t *testing.T) {
 	}
 	if !conn2.MD5SigSkipped.Load() || conn2.ExpectsNoServerAck() {
 		t.Fatal("overflowed MD5 option should set MD5SigSkipped and keep ExpectsNoServerAck=false")
+	}
+}
+
+func TestInjectFakeNoAckAndFakeRST(t *testing.T) {
+	tpl := make([]byte, 52) // 20B IPv4 + 32B TCP
+	tpl[0] = 0x45
+	binary.BigEndian.PutUint16(tpl[2:4], 52)
+	binary.BigEndian.PutUint16(tpl[4:6], 200)
+	tpl[8] = 64
+	tpl[9] = 6
+	copy(tpl[12:16], []byte{10, 0, 0, 2})
+	copy(tpl[16:20], []byte{1, 1, 1, 1})
+	binary.BigEndian.PutUint16(tpl[20:22], 40000)
+	binary.BigEndian.PutUint16(tpl[22:24], 443)
+	tpl[32] = 0x80 // 32B TCP header
+	tpl[33] = 0x10 // ACK
+
+	// FakeNoAck clears ACK flag on decoy ClientHello.
+	conn := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, []byte("hello"), "wrong_seq", nil, 1, 0, 0)
+	conn.SynSeq = 10_000
+	conn.FakeNoAck = true
+	var gotDecoy []byte
+	if err := injectWrongSeqClientHello(1500, tpl, conn, nil, nil, func(pkt []byte) error {
+		gotDecoy = append([]byte(nil), pkt...)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	flags := packet.GetTCPFlags(gotDecoy)
+	if flags.ACK || !flags.PSH {
+		t.Fatalf("FakeNoAck decoy flags = %+v, want ACK=false PSH=true", flags)
+	}
+
+	// FakeRST with MD5 + Repeat=3 emits 3 zero-payload RST+ACK packets with distinct IP IDs and MD5 digests.
+	rstConn := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, []byte("hello"), "wrong_seq", nil, 1, 0, 0)
+	rstConn.SynSeq = 10_000
+	rstConn.FakeMD5Sig = true
+	rstConn.FakeRST = true
+	rstConn.FakeRSTRepeat = 3
+	var rsts [][]byte
+	var ident uint16
+	if err := injectFakeRST(tpl, rstConn, &ident, nil, func(pkt []byte) error {
+		rsts = append(rsts, append([]byte(nil), pkt...))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(rsts) != 3 {
+		t.Fatalf("expected 3 fake RSTs, got %d", len(rsts))
+	}
+	ids := map[uint16]bool{}
+	for i, p := range rsts {
+		f := packet.GetTCPFlags(p)
+		if !f.RST || !f.ACK || f.PSH || f.SYN || f.FIN {
+			t.Fatalf("RST %d flags = %+v, want RST+ACK only", i, f)
+		}
+		if packet.TCPPayloadLen(p) != 0 {
+			t.Fatalf("RST %d payload len = %d, want 0", i, packet.TCPPayloadLen(p))
+		}
+		if packet.TCPSeqNum(p) != 10_001 {
+			t.Fatalf("RST %d seq = %d, want 10001", i, packet.TCPSeqNum(p))
+		}
+		id := packet.IPv4Ident(p)
+		if ids[id] {
+			t.Fatalf("duplicate IPv4 ID %d across fake RST repeats", id)
+		}
+		ids[id] = true
+	}
+	if bytes.Equal(rsts[0][56:72], rsts[1][56:72]) {
+		t.Fatal("expected distinct MD5 digests across fake RST repeats")
+	}
+
+	// Safety guard: FakeRST with NO active invalidation emits zero packets.
+	unsafeConn := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, []byte("hello"), "wrong_seq", nil, 1, 0, 0)
+	unsafeConn.FakeRST = true
+	emitted := 0
+	if err := injectFakeRST(tpl, unsafeConn, nil, nil, func([]byte) error {
+		emitted++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if emitted != 0 {
+		t.Fatalf("unsafe bare FakeRST emitted %d packets, want 0", emitted)
+	}
+
+	// Safety guard: FakeRST relying solely on FakeMD5Sig skips when TCP header overflows 60B.
+	bigTpl := make([]byte, 64)
+	bigTpl[0] = 0x45
+	binary.BigEndian.PutUint16(bigTpl[2:4], 64)
+	bigTpl[8] = 64
+	bigTpl[9] = 6
+	bigTpl[32] = 0xb0 // 44B TCP header
+	bigTpl[33] = 0x10
+	overflowConn := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, []byte("hello"), "wrong_seq", nil, 1, 0, 0)
+	overflowConn.FakeMD5Sig = true
+	overflowConn.FakeRST = true
+	if err := injectFakeRST(bigTpl, overflowConn, nil, nil, func([]byte) error {
+		emitted++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if emitted != 0 {
+		t.Fatalf("overflowed MD5-only FakeRST emitted %d packets, want 0", emitted)
+	}
+
+	// Safety guard: FakeRST with FakeAutoTTL > 0 but SynAckTTL == 0 (resolvedTTL == 0) emits zero packets.
+	noTTLConn := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, []byte("hello"), "wrong_seq", nil, 1, 0, 0)
+	noTTLConn.FakeAutoTTL = 2
+	noTTLConn.FakeRST = true
+	if err := injectFakeRST(tpl, noTTLConn, nil, nil, func([]byte) error {
+		emitted++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if emitted != 0 {
+		t.Fatalf("AutoTTL with SynAckTTL==0 FakeRST emitted %d packets, want 0", emitted)
+	}
+
+	// Safety guard: FakeRST with only FakeNoAck (no hard invalidation) emits zero packets.
+	noAckRST := NewFakeInjectiveConnection(nil, "10.0.0.2", "1.1.1.1", 40000, 443, []byte("hello"), "wrong_seq", nil, 1, 0, 0)
+	noAckRST.FakeNoAck = true
+	noAckRST.FakeRST = true
+	if err := injectFakeRST(tpl, noAckRST, nil, nil, func([]byte) error {
+		emitted++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if emitted != 0 {
+		t.Fatalf("FakeNoAck-only FakeRST emitted %d packets, want 0", emitted)
 	}
 }

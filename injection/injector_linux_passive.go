@@ -506,6 +506,14 @@ func (f *passiveFakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInje
 			return
 		}
 	}
+	if conn.FakeRST && conn.IsMonitoring() {
+		if err := injectFakeRST(rawCopy, conn, &identCounter, conn.IsMonitoring, f.sendRawPacket); err != nil {
+			if err == errInjectionCanceled {
+				return
+			}
+			log.Printf("inject fake RST: %v", err)
+		}
+	}
 	conn.MarkFakeSent()
 }
 

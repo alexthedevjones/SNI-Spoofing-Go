@@ -377,5 +377,13 @@ func (f *passiveWinDivertInjector) runFakeInjection(rawCopy []byte, conn *FakeIn
 			return
 		}
 	}
+	if conn.FakeRST && conn.IsMonitoring() {
+		if err := injectFakeRST(rawCopy, conn, &identCounter, conn.IsMonitoring, f.sendPacket); err != nil {
+			if err == errInjectionCanceled {
+				return
+			}
+			log.Printf("inject fake RST: %v", err)
+		}
+	}
 	conn.MarkFakeSent()
 }

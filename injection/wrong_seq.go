@@ -69,6 +69,9 @@ func injectWrongSeqClientHello(nicMTU int, template []byte, conn *FakeInjectiveC
 		}
 		packet.SetTCPSeqNum(pkt, baseWrongSeq+uint32(off))
 		packet.SetTCPFlag(pkt, "psh", isLast)
+		if conn.FakeNoAck {
+			packet.SetTCPFlag(pkt, "ack", false)
+		}
 
 		if packet.IPVersion(pkt) == 4 {
 			allowFrag := len(pkt) > 1280 || (nicMTU > 0 && len(pkt) > nicMTU)
@@ -170,4 +173,101 @@ func sleepWhileContinue(delay time.Duration, shouldContinue func() bool) bool {
 		remaining -= step
 	}
 	return shouldContinue == nil || shouldContinue()
+}
+
+// hasSafeRSTInvalidation reports whether at least one hard invalidation guard is
+// active for a fake RST packet so it cannot tear down the real TCP connection.
+func hasSafeRSTInvalidation(conn *FakeInjectiveConnection, resolvedTTL uint8, md5Attached bool) bool {
+	return resolvedTTL > 0 || conn.FakeBadChecksum || md5Attached
+}
+
+// injectFakeRST sends one or more invalidated bare TCP RST (or RST+ACK) packets
+// immediately after the fake ClientHello burst to desync stateful DPI flow tables.
+// Refuses to emit a bare valid in-window RST if no invalidation guard is active.
+func injectFakeRST(template []byte, conn *FakeInjectiveConnection, identCounter *uint16, shouldContinue func() bool, send func([]byte) error) error {
+	conn.Mu.Lock()
+	synSeq := conn.SynSeq
+	synAckTTL := conn.SynAckTTL
+	conn.Mu.Unlock()
+
+	baseIdent := uint16(0)
+	if packet.IPVersion(template) == 4 {
+		baseIdent = packet.IPv4Ident(template)
+	}
+
+	md5DigestOff := -1
+	md5Attached := false
+	if conn.FakeMD5Sig {
+		if withMD5, ok := packet.AppendTCPMD5Option(template); ok {
+			template = withMD5
+			md5DigestOff = packet.IPHeaderLen(template) + packet.TCPDataOffset(template) - 16
+			md5Attached = true
+		} else if conn.MD5SigSkipped.CompareAndSwap(false, true) {
+			log.Printf("warn: -fake-md5sig skipped: TCP header (%d bytes) leaves no room for 20-byte MD5 option", packet.TCPDataOffset(template))
+		}
+	}
+
+	resolvedTTL := resolveFakeTTL(conn.FakeTTL, conn.FakeAutoTTL, synAckTTL)
+	if !hasSafeRSTInvalidation(conn, resolvedTTL, md5Attached) {
+		log.Printf("warn: -fake-rst skipped: no active hard invalidation guard (would reset live connection)")
+		return nil
+	}
+
+	repeat := conn.FakeRSTRepeat
+	if repeat < 1 {
+		repeat = 1
+	}
+	rstSeq := (uint32(synSeq) + 1 - conn.WrongSeqOffset) & 0xffffffff
+
+	for i := 0; i < repeat; i++ {
+		if shouldContinue != nil && !shouldContinue() {
+			return errInjectionCanceled
+		}
+		pkt := packet.SetTCPPayload(template, nil)
+		if pkt == nil {
+			return fmt.Errorf("SetTCPPayload: invalid TCP/IP packet for fake RST")
+		}
+		if md5DigestOff >= 0 && i > 0 && md5DigestOff+16 <= len(pkt) {
+			_, _ = crand.Read(pkt[md5DigestOff : md5DigestOff+16])
+		}
+		packet.SetTCPSeqNum(pkt, rstSeq)
+		packet.SetTCPFlag(pkt, "syn", false)
+		packet.SetTCPFlag(pkt, "fin", false)
+		packet.SetTCPFlag(pkt, "psh", false)
+		packet.SetTCPFlag(pkt, "urg", false)
+		packet.SetTCPFlag(pkt, "rst", true)
+		packet.SetTCPFlag(pkt, "ack", !conn.FakeNoAck)
+
+		if packet.IPVersion(pkt) == 4 {
+			if baseIdent != 0 || identCounter != nil {
+				var step uint16 = 1
+				if identCounter != nil {
+					*identCounter++
+					step = *identCounter
+				}
+				ident := (baseIdent + step) & 0xffff
+				if ident == 0 {
+					ident = 1
+				}
+				packet.SetIPv4Ident(pkt, ident)
+			}
+			if resolvedTTL > 0 {
+				packet.SetIPv4TTL(pkt, resolvedTTL)
+			}
+		}
+
+		if conn.FakeBadTS {
+			packet.CorruptTCPTimestamp(pkt, fakeTimestampDelta)
+		}
+
+		packet.RecalculateIPv4AndTCPChecksums(pkt)
+		if conn.FakeBadChecksum {
+			packet.CorruptTCPChecksum(pkt)
+		}
+
+		if err := send(pkt); err != nil {
+			return err
+		}
+	}
+	return nil
 }

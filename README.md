@@ -76,6 +76,9 @@ fake-auto-ttl = 0
 fake-bad-checksum = false
 fake-bad-ts = false
 fake-md5sig = false
+fake-noack = false
+fake-rst = false
+fake-rst-repeat = 1
 wrong-seq-offset = 0
 ```
 
@@ -97,6 +100,9 @@ wrong-seq-offset = 0
 | `-fake-bad-checksum` | `false` | Corrupt TCP checksum on fake packets |
 | `-fake-bad-ts` | `false` | Corrupt TCP timestamp option on fake packets |
 | `-fake-md5sig` | `false` | Append fake RFC 2385 TCP MD5 signature option to fake packets |
+| `-fake-noack` | `false` | Clear TCP ACK flag on fake packets (PSH only; RST only when combined with `-fake-rst`) |
+| `-fake-rst` | `false` | Send invalidated fake RST after fake ClientHello (requires at least one invalidation flag) |
+| `-fake-rst-repeat` | `1` | Number of fake RST packets when `-fake-rst` is enabled |
 | `-wrong-seq-offset` | `0` | Extra negative TCP sequence offset on fake packets |
 | `-ack-timeout` | `2s` | Max wait for server response after fake injection |
 | `-utls` | `firefox` | TLS fingerprint preset |
@@ -109,6 +115,10 @@ wrong-seq-offset = 0
 | `-switch-probe-interval` | `60s` | Interval between active IP health probes |
 | `-switch-max-latency` | `2s` | Max healthy probe latency before testing standby IPs |
 | `-test` | disabled | Run built-in method test matrix |
+| `-test-extended` | `false` | Include `split-tls-record`, `fake-md5sig`, `fake-rst`, and other newer strategies in `-test` |
+| `-test-fast` | `false` | Stop `-test` on the first passing case |
+| `-test-requests` | `3` | Keep-alive HTTP requests per passing `-test` case |
+| `-skip-preflight` | `false` | Skip preflight IP check in `-test` |
 
 ## Multi-IP Failover and Auto-Switch
 

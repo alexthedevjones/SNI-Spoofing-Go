@@ -8,6 +8,7 @@ package proxy
 import (
 	"context"
 	crand "crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"sni-spoofing-go/config"
@@ -53,6 +55,9 @@ type Options struct {
 	FakeBadChecksum bool
 	FakeBadTS       bool
 	FakeMD5Sig      bool
+	FakeNoAck       bool
+	FakeRST         bool
+	FakeRSTRepeat   int
 	WrongSeqOffset  uint32
 
 	// Multi-IP active health probing (opt-in; passive failover is automatic
@@ -245,6 +250,9 @@ func newFakeConn(
 	conn.FakeBadChecksum = opts.FakeBadChecksum
 	conn.FakeBadTS = opts.FakeBadTS
 	conn.FakeMD5Sig = opts.FakeMD5Sig
+	conn.FakeNoAck = opts.FakeNoAck
+	conn.FakeRST = opts.FakeRST
+	conn.FakeRSTRepeat = opts.FakeRSTRepeat
 	conn.WrongSeqOffset = opts.WrongSeqOffset
 	return conn
 }
@@ -488,7 +496,7 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 	}
 
 	type halfCloser interface{ CloseWrite() error }
-	var serverDone atomic.Bool
+	var serverDone, clientDone atomic.Bool
 	done := make(chan struct{}, 2)
 	go func() {
 		defer func() { done <- struct{}{} }()
@@ -498,6 +506,7 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 				onHandshakeResult(ok)
 			}
 			if !ok {
+				clientDone.Store(true)
 				if hc, ok := outgoingSock.(halfCloser); ok {
 					_ = hc.CloseWrite()
 				}
@@ -505,7 +514,8 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 				return
 			}
 		}
-		relay(outgoingSock, incomingSock)
+		relay(outgoingSock, incomingSock, "client->server", &serverDone, opts.Quiet, logger)
+		clientDone.Store(true)
 		if hc, ok := outgoingSock.(halfCloser); ok {
 			_ = hc.CloseWrite()
 		}
@@ -513,7 +523,7 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 	}()
 	go func() {
 		defer func() { done <- struct{}{} }()
-		relay(incomingSock, outgoingSock)
+		relay(incomingSock, outgoingSock, "server->client", &clientDone, opts.Quiet, logger)
 		serverDone.Store(true)
 		if hc, ok := incomingSock.(halfCloser); ok {
 			_ = hc.CloseWrite()
@@ -757,8 +767,43 @@ func nonEmptyFragments(frags [][]byte) int {
 	return n
 }
 
-func relay(dst, src net.Conn) {
-	_, _ = io.Copy(dst, src)
+func relay(dst, src net.Conn, dir string, peerDone *atomic.Bool, quiet bool, logger *log.Logger) {
+	n, err := io.Copy(dst, src)
+	if quiet || err == nil || logger == nil {
+		return
+	}
+	kind := classifyRelayErr(err)
+	if kind == "" || (kind == "timeout" && peerDone != nil && peerDone.Load()) {
+		return
+	}
+	logger.Printf("relay %s: %s after %d bytes", dir, kind, n)
+}
+
+func classifyRelayErr(err error) string {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		return ""
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	if errors.Is(err, syscall.ECONNRESET) {
+		return "reset"
+	}
+	if errors.Is(err, syscall.EPIPE) {
+		return "broken-pipe"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "connection reset"), strings.Contains(msg, "forcibly closed"), strings.Contains(msg, "aborted by the software"):
+		return "reset"
+	case strings.Contains(msg, "broken pipe"):
+		return "broken-pipe"
+	case strings.Contains(msg, "use of closed network connection"):
+		return ""
+	default:
+		return "error"
+	}
 }
 
 func stopMonitoring(fakeInjector injection.TCPInjector, conn *injection.FakeInjectiveConnection) {

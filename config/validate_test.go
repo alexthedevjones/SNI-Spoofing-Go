@@ -44,6 +44,9 @@ fake-auto-ttl = 2
 fake-bad-checksum = true
 fake-bad-ts = true
 fake-md5sig = true
+fake-noack = true
+fake-rst = true
+fake-rst-repeat = 3
 wrong-seq-offset = 4096
 `
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
@@ -53,7 +56,7 @@ wrong-seq-offset = 4096
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !opts.SplitTLSRecord || opts.FakeTTL != 6 || opts.FakeAutoTTL != 2 || !opts.FakeBadChecksum || !opts.FakeBadTS || !opts.FakeMD5Sig || opts.WrongSeqOffset != 4096 {
+	if !opts.SplitTLSRecord || opts.FakeTTL != 6 || opts.FakeAutoTTL != 2 || !opts.FakeBadChecksum || !opts.FakeBadTS || !opts.FakeMD5Sig || !opts.FakeNoAck || !opts.FakeRST || opts.FakeRSTRepeat != 3 || opts.WrongSeqOffset != 4096 {
 		t.Fatalf("parsed opts mismatch: %+v", opts)
 	}
 }

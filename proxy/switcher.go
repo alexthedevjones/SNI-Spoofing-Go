@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,8 @@ import (
 
 	"sni-spoofing-go/config"
 	"sni-spoofing-go/injection"
+
+	utls "github.com/refraction-networking/utls"
 )
 
 const (
@@ -27,8 +30,14 @@ const (
 	probeTimeout               = 5 * time.Second
 	probeRetryDelay            = time.Second
 	minStandbySweepInterval    = 30 * time.Second
-	probeUserAgent             = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
+	probeUserAgent             = "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0"
+	liveTrafficWindowMult      = 3
 )
+
+// errCleanPostTLSEOF marks a probe whose TLS handshake and certificate
+// verification succeeded, followed by a clean TCP FIN / TLS close_notify on
+// the HTTP read with no upstream reset or timeout.
+var errCleanPostTLSEOF = errors.New("clean EOF after verified TLS")
 
 var ipBackoffSchedule = []time.Duration{
 	2 * time.Minute,
@@ -47,6 +56,8 @@ type ipSelector struct {
 	backoffSteps    []int
 	cooldownUntil   []time.Time
 	lastLiveSuccess []time.Time
+	activeLiveConns []int
+	liveDegraded    []bool
 	lastSwitch      time.Time
 	lastSweep       time.Time
 	triggerCh       chan struct{}
@@ -79,6 +90,8 @@ func newIPSelector(ips []string, passiveFailover, activeProbing bool, logger *lo
 		backoffSteps:    make([]int, len(copied)),
 		cooldownUntil:   make([]time.Time, len(copied)),
 		lastLiveSuccess: make([]time.Time, len(copied)),
+		activeLiveConns: make([]int, len(copied)),
+		liveDegraded:    make([]bool, len(copied)),
 		triggerCh:       make(chan struct{}, 1),
 		logger:          logger,
 		quiet:           quiet,
@@ -180,18 +193,70 @@ func (s *ipSelector) RecordLiveSuccess(ip string) {
 		return
 	}
 	s.lastLiveSuccess[idx] = s.now()
+	s.liveDegraded[idx] = false
 }
 
-// probeFailureThreshold returns 3 when real user traffic succeeded on ip within
-// interval and no live failures are pending, otherwise 2.
-func (s *ipSelector) probeFailureThreshold(ip string, interval time.Duration) int {
+// AddActiveLiveConn increments the count of currently open verified live user
+// connections on ip and refreshes lastLiveSuccess.
+func (s *ipSelector) AddActiveLiveConn(ip string) {
+	if !s.passiveFailover {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	idx, ok := s.idxByIP[ip]
 	if !ok {
-		return 2
+		return
 	}
-	if s.failCounts[idx] == 0 && !s.lastLiveSuccess[idx].IsZero() && s.now().Sub(s.lastLiveSuccess[idx]) <= interval {
+	s.activeLiveConns[idx]++
+	s.lastLiveSuccess[idx] = s.now()
+	s.liveDegraded[idx] = false
+}
+
+// RemoveActiveLiveConn decrements the count of currently open verified live
+// user connections on ip.
+func (s *ipSelector) RemoveActiveLiveConn(ip string) {
+	if !s.passiveFailover {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx, ok := s.idxByIP[ip]
+	if !ok {
+		return
+	}
+	if s.activeLiveConns[idx] > 0 {
+		s.activeLiveConns[idx]--
+	}
+}
+
+// hasHealthyLiveTraffic reports whether real user traffic is currently open on
+// ip or succeeded within liveTrafficWindowMult*interval with at most one
+// pending live failure (below passiveFailureThreshold).
+func (s *ipSelector) hasHealthyLiveTraffic(ip string, interval time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx, ok := s.idxByIP[ip]
+	if !ok {
+		return false
+	}
+	if s.liveDegraded[idx] || s.failCounts[idx] > 1 {
+		return false
+	}
+	if s.activeLiveConns[idx] > 0 {
+		return true
+	}
+	if interval <= 0 {
+		interval = defaultSwitchProbeInterval
+	}
+	window := liveTrafficWindowMult * interval
+	return !s.lastLiveSuccess[idx].IsZero() && s.now().Sub(s.lastLiveSuccess[idx]) <= window
+}
+
+// probeFailureThreshold returns 3 when real user traffic is healthy on ip,
+// otherwise 2.
+func (s *ipSelector) probeFailureThreshold(ip string, interval time.Duration) int {
+	if s.hasHealthyLiveTraffic(ip, interval) {
 		return 3
 	}
 	return 2
@@ -220,6 +285,8 @@ func (s *ipSelector) RecordFailure(ip string) {
 	}
 	if s.activeProbing {
 		s.failCounts[idx] = 0
+		s.lastLiveSuccess[idx] = time.Time{}
+		s.liveDegraded[idx] = true
 		s.mu.Unlock()
 		select {
 		case s.triggerCh <- struct{}{}:
@@ -270,6 +337,7 @@ func (s *ipSelector) penalizeLocked(idx int) {
 	}
 	s.failCounts[idx] = 0
 	s.lastLiveSuccess[idx] = time.Time{}
+	s.liveDegraded[idx] = false
 }
 
 func (s *ipSelector) canLatencySwitch() bool {
@@ -312,6 +380,7 @@ func (s *ipSelector) Promote(expectedOld, newIP string, penalizeOld bool, reason
 	s.failCounts[nextIdx] = 0
 	s.backoffSteps[nextIdx] = 0
 	s.cooldownUntil[nextIdx] = time.Time{}
+	s.liveDegraded[nextIdx] = false
 	s.lastSwitch = s.now()
 	s.mu.Unlock()
 
@@ -328,13 +397,40 @@ func isDeterministicProbeErr(err error) bool {
 	if errors.As(err, &certErr) {
 		return true
 	}
+	var uCertErr *utls.CertificateVerificationError
+	if errors.As(err, &uCertErr) {
+		return true
+	}
 	var alertErr tls.AlertError
-	return errors.As(err, &alertErr)
+	if errors.As(err, &alertErr) {
+		return true
+	}
+	var uAlertErr utls.AlertError
+	if errors.As(err, &uAlertErr) {
+		return true
+	}
+	var unkAuth x509.UnknownAuthorityError
+	if errors.As(err, &unkAuth) {
+		return true
+	}
+	var hostErr x509.HostnameError
+	if errors.As(err, &hostErr) {
+		return true
+	}
+	var certInvalid x509.CertificateInvalidError
+	return errors.As(err, &certInvalid)
 }
 
-func (s *ipSelector) probeWithRetry(ctx context.Context, ip string, probe probeFunc, preemptOnTrigger bool) (time.Duration, error, bool) {
+func (s *ipSelector) probeWithRetry(ctx context.Context, ip string, probe probeFunc, preemptOnTrigger bool, interval ...time.Duration) (time.Duration, error, bool) {
 	lat, err := probe(ctx, ip)
 	if err == nil || ctx.Err() != nil || isDeterministicProbeErr(err) {
+		return lat, err, false
+	}
+	var iv time.Duration
+	if len(interval) > 0 {
+		iv = interval[0]
+	}
+	if errors.Is(err, errCleanPostTLSEOF) && s.hasHealthyLiveTraffic(ip, iv) {
 		return lat, err, false
 	}
 	delay := s.probeRetryDelay
@@ -424,7 +520,7 @@ func (s *ipSelector) runAutoSwitchLoop(ctx context.Context, interval, maxLatency
 				badSlowProbes = 0
 				lastActiveIP = cur
 			}
-			lat, err, preempted := s.probeWithRetry(ctx, cur, probe, true)
+			lat, err, preempted := s.probeWithRetry(ctx, cur, probe, true, interval)
 			if ctx.Err() != nil {
 				return
 			}
@@ -439,6 +535,13 @@ func (s *ipSelector) runAutoSwitchLoop(ctx context.Context, interval, maxLatency
 			}
 			var count, threshold int
 			if err != nil {
+				if errors.Is(err, errCleanPostTLSEOF) && s.hasHealthyLiveTraffic(cur, interval) {
+					badSlowProbes = 0
+					if !s.quiet && s.logger != nil {
+						s.logger.Printf("ip-probe: active %s %v (live traffic healthy; keeping active IP)", cur, err)
+					}
+					continue
+				}
 				badErrProbes++
 				badSlowProbes = 0
 				count = badErrProbes
@@ -507,9 +610,41 @@ func (s *ipSelector) tryPromoteStandby(ctx context.Context, req switchRequest, p
 	return false
 }
 
+func newProbeUTLSConn(conn net.Conn, serverName string, roots *x509.CertPool) (*utls.UConn, error) {
+	if roots == nil {
+		roots = methodTestRootCAs()
+	}
+	spec, err := utls.UTLSIdToSpec(utls.HelloFirefox_120)
+	if err != nil {
+		return nil, err
+	}
+	replacedALPN := false
+	for _, ext := range spec.Extensions {
+		if alpn, ok := ext.(*utls.ALPNExtension); ok {
+			alpn.AlpnProtocols = []string{"http/1.1"}
+			replacedALPN = true
+			break
+		}
+	}
+	if !replacedALPN {
+		spec.Extensions = append(spec.Extensions, &utls.ALPNExtension{AlpnProtocols: []string{"http/1.1"}})
+	}
+	uCfg := &utls.Config{
+		ServerName: serverName,
+		RootCAs:    roots,
+		MinVersion: utls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+	}
+	uconn := utls.UClient(conn, uCfg, utls.HelloCustom)
+	if err := uconn.ApplyPreset(&spec); err != nil {
+		return nil, err
+	}
+	return uconn, nil
+}
+
 // probeTargetIP verifies end-to-end SNI spoofing against targetIP by running a
-// real TLS handshake + HTTP GET /cdn-cgi/trace through handleConnectionToIP over
-// an in-memory net.Pipe, reusing the live injector and fragmentation path.
+// real uTLS handshake + HTTP HEAD / through handleConnectionToIP over an
+// in-memory net.Pipe, reusing the live injector and fragmentation path.
 func probeTargetIP(
 	ctx context.Context,
 	targetIP string,
@@ -540,11 +675,13 @@ func probeTargetIP(
 		_ = clientConn.SetDeadline(dl)
 	}
 
-	tlsCfg := testTLSConfig(probeSNI)
-	tlsCfg.MinVersion = tls.VersionTLS12
-	tlsCfg.NextProtos = []string{"http/1.1"}
-	tlsCfg.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256}
-	tlsConn := tls.Client(clientConn, tlsCfg)
+	tlsConn, err := newProbeUTLSConn(clientConn, probeSNI, nil)
+	if err != nil {
+		cancel()
+		_ = clientConn.Close()
+		<-done
+		return 0, fmt.Errorf("tls client init: %w", err)
+	}
 	teardown := func() {
 		cancel()
 		_ = clientConn.Close()
@@ -556,7 +693,7 @@ func probeTargetIP(
 		return 0, fmt.Errorf("tls handshake: %w", err)
 	}
 
-	req := fmt.Sprintf("GET /cdn-cgi/trace HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: */*\r\nConnection: close\r\n\r\n", probeSNI, probeUserAgent)
+	req := fmt.Sprintf("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: */*\r\nConnection: close\r\n\r\n", probeSNI, probeUserAgent)
 	if _, err := tlsConn.Write([]byte(req)); err != nil {
 		teardown()
 		return 0, fmt.Errorf("http write: %w", err)
@@ -564,13 +701,18 @@ func probeTargetIP(
 
 	line, err := bufio.NewReader(tlsConn).ReadString('\n')
 	elapsed := time.Since(start)
+	ctxErr := probeCtx.Err()
 	teardown()
 
 	if err != nil {
+		if ctxErr != nil {
+			return 0, fmt.Errorf("http read: %w", ctxErr)
+		}
 		if errors.Is(err, io.EOF) {
 			if uerr := upstreamErr.Load(); uerr != nil && *uerr != nil {
 				return 0, fmt.Errorf("http read: %w (upstream: %v)", err, *uerr)
 			}
+			return 0, fmt.Errorf("http read: %w (%w)", err, errCleanPostTLSEOF)
 		}
 		return 0, fmt.Errorf("http read: %w", err)
 	}

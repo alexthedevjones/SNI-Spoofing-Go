@@ -11,8 +11,15 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"bufio"
+	"crypto/x509"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	utls "github.com/refraction-networking/utls"
 )
 
 func TestIPSelector_PassiveFailoverAndBackoff(t *testing.T) {
@@ -245,22 +252,41 @@ func TestIPSelector_LiveTrafficWeightingAndThreshold(t *testing.T) {
 		t.Fatalf("with fresh live traffic threshold = %d, want 3", got)
 	}
 
-	// Pending live failure lowers threshold back to 2.
+	// A single transient live failure keeps threshold at 3; two pending failures drop it to 2.
+	sel.RecordFailure("104.1.1.1")
+	if got := sel.probeFailureThreshold("104.1.1.1", interval); got != 3 {
+		t.Fatalf("with 1 transient live failure threshold = %d, want 3", got)
+	}
 	sel.RecordFailure("104.1.1.1")
 	if got := sel.probeFailureThreshold("104.1.1.1", interval); got != 2 {
-		t.Fatalf("with pending live failure threshold = %d, want 2", got)
+		t.Fatalf("with 2 pending live failures threshold = %d, want 2", got)
 	}
 
-	// Clearing live failure restores threshold 3 while still within interval.
+	// Clearing live failure restores threshold 3 while still within 3*interval.
 	sel.RecordSuccess("104.1.1.1")
 	if got := sel.probeFailureThreshold("104.1.1.1", interval); got != 3 {
 		t.Fatalf("after clearing failure threshold = %d, want 3", got)
 	}
 
-	// Stale live traffic beyond interval returns threshold 2.
+	// Live traffic remains fresh at 2*interval, then expires past 3*interval.
+	now = now.Add(2 * interval)
+	if got := sel.probeFailureThreshold("104.1.1.1", interval); got != 3 {
+		t.Fatalf("at 2*interval threshold = %d, want 3", got)
+	}
 	now = now.Add(interval + time.Second)
 	if got := sel.probeFailureThreshold("104.1.1.1", interval); got != 2 {
 		t.Fatalf("with stale live traffic threshold = %d, want 2", got)
+	}
+
+	// Open verified live connection keeps threshold at 3 even after lastLiveSuccess ages out.
+	sel.AddActiveLiveConn("104.1.1.1")
+	now = now.Add(10 * interval)
+	if got := sel.probeFailureThreshold("104.1.1.1", interval); got != 3 {
+		t.Fatalf("with active live conn threshold = %d, want 3", got)
+	}
+	sel.RemoveActiveLiveConn("104.1.1.1")
+	if got := sel.probeFailureThreshold("104.1.1.1", interval); got != 2 {
+		t.Fatalf("after removing active live conn threshold = %d, want 2", got)
 	}
 }
 
@@ -424,5 +450,154 @@ func TestRelayWithOptionalHRR_SurfacesUpstreamErrAndLiveSuccess(t *testing.T) {
 	got := upstreamErr.Load()
 	if got == nil || *got == nil || !errors.Is(*got, wantErr) {
 		t.Fatalf("upstreamErr = %v, want %v", got, wantErr)
+	}
+}
+
+func TestIPSelector_CleanPostTLSEOFRespectsHealthyLiveTraffic(t *testing.T) {
+	var logBuf bytes.Buffer
+	sel := newIPSelector([]string{"104.1.1.1", "104.1.1.2"}, true, true, log.New(&logBuf, "", 0), false)
+	sel.probeRetryDelay = 0
+	sel.AddActiveLiveConn("104.1.1.1")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var activeProbes atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sel.runAutoSwitchLoop(ctx, 10*time.Millisecond, 2*time.Second, func(_ context.Context, ip string) (time.Duration, error) {
+			if ip == "104.1.1.1" {
+				if activeProbes.Add(1) >= 8 {
+					cancel()
+				}
+				return 0, fmt.Errorf("http read: %w (%w)", io.EOF, errCleanPostTLSEOF)
+			}
+			return 20 * time.Millisecond, nil
+		})
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("runAutoSwitchLoop did not stop")
+	}
+	if got := sel.Current(); got != "104.1.1.1" {
+		t.Fatalf("active IP switched to %s despite healthy live traffic on clean post-TLS EOF", got)
+	}
+	if !strings.Contains(logBuf.String(), "live traffic healthy; keeping active IP") {
+		t.Fatalf("expected healthy live traffic log, got:\n%s", logBuf.String())
+	}
+
+	// Once idle (no active live conns and stale lastLiveSuccess), clean post-TLS EOF still switches.
+	sel2 := newIPSelector([]string{"104.1.1.1", "104.1.1.2"}, true, true, log.New(io.Discard, "", 0), true)
+	sel2.probeRetryDelay = 0
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		sel2.runAutoSwitchLoop(ctx2, 10*time.Millisecond, 2*time.Second, func(_ context.Context, ip string) (time.Duration, error) {
+			if ip == "104.1.1.1" {
+				return 0, fmt.Errorf("http read: %w (%w)", io.EOF, errCleanPostTLSEOF)
+			}
+			cancel2()
+			return 20 * time.Millisecond, nil
+		})
+	}()
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		cancel2()
+		t.Fatal("idle runAutoSwitchLoop did not switch")
+	}
+	if got := sel2.Current(); got != "104.1.1.2" {
+		t.Fatalf("idle active IP = %s, want 104.1.1.2", got)
+	}
+}
+
+func TestIsDeterministicProbeErr_UTLSTypes(t *testing.T) {
+	if !isDeterministicProbeErr(fmt.Errorf("tls handshake: %w", utls.AlertError(40))) {
+		t.Fatal("expected utls.AlertError to be deterministic")
+	}
+	if !isDeterministicProbeErr(fmt.Errorf("tls handshake: %w", &utls.CertificateVerificationError{Err: errors.New("bad cert")})) {
+		t.Fatal("expected *utls.CertificateVerificationError to be deterministic")
+	}
+	if isDeterministicProbeErr(fmt.Errorf("http read: %w", io.EOF)) {
+		t.Fatal("io.EOF should not be deterministic")
+	}
+}
+
+func TestNewProbeUTLSConn_NegotiatesHTTP11OverH2Server(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead {
+			t.Errorf("method = %s, want HEAD", r.Method)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+
+	rawConn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial test server: %v", err)
+	}
+	defer rawConn.Close()
+
+	serverName := "example.com"
+	if len(srv.Certificate().DNSNames) > 0 {
+		serverName = srv.Certificate().DNSNames[0]
+	} else if len(srv.Certificate().IPAddresses) > 0 {
+		serverName = srv.Certificate().IPAddresses[0].String()
+	}
+	uconn, err := newProbeUTLSConn(rawConn, serverName, roots)
+	if err != nil {
+		t.Fatalf("newProbeUTLSConn: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := uconn.HandshakeContext(ctx); err != nil {
+		t.Fatalf("uTLS handshake failed: %v", err)
+	}
+	if proto := uconn.ConnectionState().NegotiatedProtocol; proto != "" && proto != "http/1.1" {
+		t.Fatalf("NegotiatedProtocol = %q, want http/1.1", proto)
+	}
+
+	req := fmt.Sprintf("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: */*\r\nConnection: close\r\n\r\n", serverName, probeUserAgent)
+	if _, err := uconn.Write([]byte(req)); err != nil {
+		t.Fatalf("write HEAD: %v", err)
+	}
+	line, err := bufio.NewReader(uconn).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read status line: %v", err)
+	}
+	if !strings.HasPrefix(line, "HTTP/1.1 204") {
+		t.Fatalf("status line = %q, want HTTP/1.1 204...", line)
+	}
+}
+
+func TestIPSelector_LiveDegradedPersistsAfterPassiveTrigger(t *testing.T) {
+	sel := newIPSelector([]string{"104.1.1.1", "104.1.1.2"}, true, true, log.New(io.Discard, "", 0), true)
+	interval := 60 * time.Second
+	sel.AddActiveLiveConn("104.1.1.1")
+	if !sel.hasHealthyLiveTraffic("104.1.1.1", interval) {
+		t.Fatal("expected healthy live traffic with active conn")
+	}
+	// Three live failures fire triggerCh and zero failCounts, but must keep liveDegraded=true.
+	sel.RecordFailure("104.1.1.1")
+	sel.RecordFailure("104.1.1.1")
+	sel.RecordFailure("104.1.1.1")
+	if sel.hasHealthyLiveTraffic("104.1.1.1", interval) {
+		t.Fatal("expected liveDegraded to force hasHealthyLiveTraffic=false after passive trigger")
+	}
+	if got := sel.probeFailureThreshold("104.1.1.1", interval); got != 2 {
+		t.Fatalf("threshold after passive trigger = %d, want 2", got)
+	}
+	// Fresh verified live success clears liveDegraded.
+	sel.RecordLiveSuccess("104.1.1.1")
+	if !sel.hasHealthyLiveTraffic("104.1.1.1", interval) {
+		t.Fatal("expected RecordLiveSuccess to clear liveDegraded")
 	}
 }

@@ -487,6 +487,7 @@ func handleConnection(
 	}
 	var onResult func(ok bool)
 	var onLiveSuccess func()
+	var onLiveStart, onLiveEnd func()
 	if switcher != nil {
 		onResult = func(ok bool) {
 			if ok {
@@ -498,12 +499,23 @@ func handleConnection(
 		onLiveSuccess = func() {
 			switcher.RecordLiveSuccess(usedIP)
 		}
+		onLiveStart = func() {
+			switcher.AddActiveLiveConn(usedIP)
+		}
+		onLiveEnd = func() {
+			switcher.RemoveActiveLiveConn(usedIP)
+		}
 	}
 
-	relayWithOptionalHRR(incomingSock, outgoingSock, needFragment, opts, logger, onResult, onLiveSuccess, upstreamErr)
+	relayWithOptionalHRR(incomingSock, outgoingSock, needFragment, opts, logger, onResult, onLiveSuccess, upstreamErr, onLiveStart, onLiveEnd)
 }
 
-func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, opts Options, logger *log.Logger, onHandshakeResult func(ok bool), onLiveSuccess func(), upstreamErr *atomic.Pointer[error]) {
+func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, opts Options, logger *log.Logger, onHandshakeResult func(ok bool), onLiveSuccess func(), upstreamErr *atomic.Pointer[error], liveHooks ...func()) {
+	var onLiveStart, onLiveEnd func()
+	if len(liveHooks) >= 2 {
+		onLiveStart = liveHooks[0]
+		onLiveEnd = liveHooks[1]
+	}
 	var isHRR bool
 	var isAlert bool
 	var isTruncated bool
@@ -532,14 +544,22 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 	if !isHRR && !isAlert && !isTruncated && onHandshakeResult != nil {
 		onHandshakeResult(true)
 	}
-	var liveRecorded atomic.Bool
-	recordLiveOnce := func() {
-		if onLiveSuccess != nil && liveRecorded.CompareAndSwap(false, true) {
+	var liveActive atomic.Bool
+	startLive := func() {
+		if onLiveStart != nil && liveActive.CompareAndSwap(false, true) {
+			onLiveStart()
+		} else if onLiveStart == nil && onLiveSuccess != nil && liveActive.CompareAndSwap(false, true) {
 			onLiveSuccess()
 		}
 	}
+	stopLive := func() {
+		if onLiveEnd != nil && liveActive.CompareAndSwap(true, false) {
+			onLiveEnd()
+		}
+	}
+	defer stopLive()
 	if validServerHello {
-		recordLiveOnce()
+		startLive()
 	}
 
 	type halfCloser interface{ CloseWrite() error }
@@ -561,6 +581,7 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 				_ = outgoingSock.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
 				return
 			}
+			startLive()
 		}
 		_, _ = relay(outgoingSock, incomingSock, "client->server", &serverDone, opts.Quiet, logger)
 		clientDone.Store(true)
@@ -572,10 +593,14 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 	go func() {
 		defer func() { done <- struct{}{} }()
 		n, rerr := relay(incomingSock, outgoingSock, "server->client", &clientDone, opts.Quiet, logger)
-		// Record live traffic only when enough server bytes flowed to rule out
-		// a bare 7-byte TLS Alert, and never when HRR/peek already flagged failure.
-		if n >= 43 && !isAlert && !isTruncated && !hrrFailed.Load() && (!checkHRR || validServerHello || isHRR) {
-			recordLiveOnce()
+		// Refresh live success on clean server-side completion when enough bytes
+		// flowed to rule out a bare 7-byte TLS Alert or post-ServerHello DPI RST.
+		rkind := classifyRelayErr(rerr)
+		cleanEnd := rkind == "" || (rkind == "timeout" && clientDone.Load())
+		if cleanEnd && n >= 43 && !isAlert && !isTruncated && !hrrFailed.Load() && (!checkHRR || validServerHello || isHRR) {
+			if onLiveSuccess != nil {
+				onLiveSuccess()
+			}
 		}
 		if rerr != nil && upstreamErr != nil {
 			kind := classifyRelayErr(rerr)

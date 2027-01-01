@@ -306,14 +306,14 @@ func runMethodE2E(parent context.Context, cfg *config.Config, opts Options, requ
 		if stopped {
 			return
 		}
+		drainWait := 5 * time.Second
 		if drainBounded {
-			select {
-			case <-proxyErr:
-			case <-time.After(2 * time.Second):
-			}
-			return
+			drainWait = 2 * time.Second
 		}
-		<-proxyErr
+		select {
+		case <-proxyErr:
+		case <-time.After(drainWait):
+		}
 	}()
 
 	var listenAddr string
@@ -564,7 +564,7 @@ func ClassifyTestError(err error) string {
 func FormatRecommendedCLI(exe string, cfg *config.Config, injector injection.InjectorMode, tc MatrixCase) string {
 	var b strings.Builder
 	if strings.ContainsAny(exe, " \t") {
-		exe = strconv.Quote(exe)
+		exe = fmt.Sprintf("\"%s\"", strings.ReplaceAll(exe, "\"", "\\\""))
 	}
 	fmt.Fprintf(&b, "%s -listen 127.0.0.1:40443 -connect %s:%d -fake-sni %s -injector %s -utls %s -fake-repeat %d",
 		exe, cfg.ConnectIP, cfg.ConnectPort, cfg.FakeSNI, injector, tc.UTLS, tc.FakeRepeat)
@@ -645,8 +645,8 @@ func methodTestRootCAs() *x509.CertPool {
 			pool = x509.NewCertPool()
 		}
 
-		elevated, _ := privilege.IsElevated()
-		allowEnvCA := !elevated || !systemOK
+		elevated, elevErr := privilege.IsElevated()
+		allowEnvCA := (elevErr == nil && !elevated) || !systemOK
 		appended := appendCertFiles(pool, caBundleCandidates(allowEnvCA))
 		appended = appendCertDirs(pool, caDirCandidates(allowEnvCA)) || appended
 		if systemOK || appended {

@@ -88,7 +88,7 @@ func (a *App) clearStatus() {
 	a.mu.Lock()
 	a.status = ProxyStatus{}
 	a.mu.Unlock()
-	a.emitStatus(a.status)
+	a.emitStatus(ProxyStatus{})
 }
 
 func (a *App) GetDefaultConfig() ProxyConfig {

@@ -112,15 +112,18 @@ func ethIPv4TCP(linkLen int, etherType uint16, proto byte, src, dst [4]byte) []b
 		binary.BigEndian.PutUint16(pkt[12:], etherType)
 	}
 	pkt[linkLen] = 0x45 // IPv4, IHL=5
+	binary.BigEndian.PutUint16(pkt[linkLen+2:], 40)
 	pkt[linkLen+9] = proto
 	copy(pkt[linkLen+12:], src[:])
 	copy(pkt[linkLen+16:], dst[:])
+	binary.BigEndian.PutUint16(pkt[linkLen+20:], 50000)
+	binary.BigEndian.PutUint16(pkt[linkLen+22:], 443)
 	return pkt
 }
 
 func runFilter(t *testing.T, linkLen int, host [4]byte, pkt []byte) int {
 	t.Helper()
-	vm, err := bpf.NewVM(buildTCPHostFilter(linkLen, host))
+	vm, err := bpf.NewVM(buildTCPHostFilter(linkLen, host, 443))
 	if err != nil {
 		t.Fatalf("NewVM: %v", err)
 	}
@@ -162,5 +165,23 @@ func TestBuildTCPHostFilterNull(t *testing.T) {
 	}
 	if runFilter(t, 4, host, ethIPv4TCP(4, 0, 17, host, other)) != 0 {
 		t.Error("DLT_NULL non-TCP should be dropped")
+	}
+}
+
+func TestBuildTCPHostFilterDropsBulkAndWrongPort(t *testing.T) {
+	host := [4]byte{104, 19, 229, 21}
+	other := [4]byte{1, 1, 1, 1}
+
+	bulk := ethIPv4TCP(14, 0x0800, 6, other, host)
+	binary.BigEndian.PutUint16(bulk[14+2:], 1400)
+	if runFilter(t, 14, host, bulk) != 0 {
+		t.Error("bulk packet (>128B) should be dropped")
+	}
+
+	wrongPort := ethIPv4TCP(14, 0x0800, 6, other, host)
+	binary.BigEndian.PutUint16(wrongPort[14+20:], 50000)
+	binary.BigEndian.PutUint16(wrongPort[14+22:], 80)
+	if runFilter(t, 14, host, wrongPort) != 0 {
+		t.Error("non-443 TCP packet should be dropped")
 	}
 }

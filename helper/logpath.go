@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -61,9 +62,22 @@ func LogHelperStartup(listenAddr string, parentPID int, guiEvent string, args []
 func redactArgv(args []string) []string {
 	out := make([]string, len(args))
 	copy(out, args)
-	for i := 0; i < len(out)-1; i++ {
-		if out[i] == "-token" || out[i] == "-token-file" {
+	for i := 0; i < len(out); i++ {
+		arg := out[i]
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		trimmed := strings.TrimLeft(arg, "-")
+		if name, _, hasEq := strings.Cut(trimmed, "="); hasEq {
+			if name == "token" || name == "token-file" {
+				prefix := arg[:len(arg)-len(trimmed)]
+				out[i] = prefix + name + "=[redacted]"
+			}
+			continue
+		}
+		if (trimmed == "token" || trimmed == "token-file") && i+1 < len(out) {
 			out[i+1] = "[redacted]"
+			i++
 		}
 	}
 	return out

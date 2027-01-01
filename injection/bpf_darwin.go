@@ -89,7 +89,7 @@ func openBPF(ifaceName string) (fd, bufLen, dlt int, err error) {
 
 // setBPFFilter installs a coarse capture filter (best-effort). Exact 4-tuple matching is done
 // in userspace, so correctness never depends on this filter.
-func setBPFFilter(fd, linkLen int, connectIPs []string) error {
+func setBPFFilter(fd, linkLen int, connectIPs []string, connectPort uint16) error {
 	hosts := make([][4]byte, 0, len(connectIPs))
 	for _, s := range connectIPs {
 		ip := net.ParseIP(s).To4()
@@ -107,7 +107,7 @@ func setBPFFilter(fd, linkLen int, connectIPs []string) error {
 		return fmt.Errorf("no IPv4 connect hosts")
 	}
 
-	insns, err := bpf.Assemble(buildTCPHostsFilter(linkLen, hosts))
+	insns, err := bpf.Assemble(buildTCPHostsFilter(linkLen, hosts, connectPort))
 	if err != nil {
 		return err
 	}
@@ -120,13 +120,14 @@ func setBPFFilter(fd, linkLen int, connectIPs []string) error {
 }
 
 // buildTCPHostFilter matches IPv4 TCP segments whose source or destination is host.
-func buildTCPHostFilter(linkLen int, host [4]byte) []bpf.Instruction {
-	return buildTCPHostsFilter(linkLen, [][4]byte{host})
+func buildTCPHostFilter(linkLen int, host [4]byte, connectPort uint16) []bpf.Instruction {
+	return buildTCPHostsFilter(linkLen, [][4]byte{host}, connectPort)
 }
 
-// buildTCPHostsFilter matches IPv4 TCP segments whose source or destination is in hosts.
-// Capture length is capped to linkLen+128 so bulk TLS payloads are not copied to userspace.
-func buildTCPHostsFilter(linkLen int, hosts [][4]byte) []bpf.Instruction {
+// buildTCPHostsFilter matches small IPv4 TCP segments (<=128B total IPv4 length) whose
+// source or destination is in hosts (and matches connectPort when non-zero).
+// Capture length is capped to linkLen+128 so bulk TLS payloads are dropped in kernel.
+func buildTCPHostsFilter(linkLen int, hosts [][4]byte, connectPort uint16) []bpf.Instruction {
 	accept := uint32(linkLen + 128)
 	const drop = 0
 	n := len(hosts)
@@ -135,7 +136,12 @@ func buildTCPHostsFilter(linkLen int, hosts [][4]byte) []bpf.Instruction {
 	if linkLen == 14 {
 		base = 2
 	}
-	dropIdx := base + 4 + 2*n
+	portInsns := 0
+	if connectPort > 0 {
+		portInsns = 5
+	}
+	// Layout: [eth(2)] + proto(2) + totlen(2) + [port(5)] + srcIP(1+n) + dstIP(1+n) + drop + accept
+	dropIdx := base + 4 + portInsns + 2 + 2*n
 	acceptIdx := dropIdx + 1
 
 	if linkLen == 14 {
@@ -147,8 +153,20 @@ func buildTCPHostsFilter(linkLen int, hosts [][4]byte) []bpf.Instruction {
 	ins = append(ins,
 		bpf.LoadAbsolute{Off: uint32(linkLen + 9), Size: 1},
 		bpf.JumpIf{Cond: bpf.JumpEqual, Val: 6, SkipFalse: uint8(dropIdx - (base + 2))},
-		bpf.LoadAbsolute{Off: uint32(linkLen + 12), Size: 4}, // src IP
+		bpf.LoadAbsolute{Off: uint32(linkLen + 2), Size: 2},
+		bpf.JumpIf{Cond: bpf.JumpGreaterThan, Val: 128, SkipTrue: uint8(dropIdx - (base + 4))},
 	)
+	if connectPort > 0 {
+		p := uint32(connectPort)
+		ins = append(ins,
+			bpf.LoadMemShift{Off: uint32(linkLen)},
+			bpf.LoadIndirect{Off: uint32(linkLen), Size: 2},
+			bpf.JumpIf{Cond: bpf.JumpEqual, Val: p, SkipTrue: 2},
+			bpf.LoadIndirect{Off: uint32(linkLen + 2), Size: 2},
+			bpf.JumpIf{Cond: bpf.JumpEqual, Val: p, SkipFalse: uint8(dropIdx - (base + 4 + portInsns))},
+		)
+	}
+	ins = append(ins, bpf.LoadAbsolute{Off: uint32(linkLen + 12), Size: 4}) // src IP
 	for _, h := range hosts {
 		idx := len(ins)
 		ins = append(ins, bpf.JumpIf{Cond: bpf.JumpEqual, Val: binary.BigEndian.Uint32(h[:]), SkipTrue: uint8(acceptIdx - idx - 1)})

@@ -28,6 +28,7 @@ const (
 	defaultSwitchMaxLatency    = 2 * time.Second
 	switchHysteresisCooldown   = 2 * time.Minute
 	probeTimeout               = 5 * time.Second
+	standbySweepTimeout        = 20 * time.Second
 	probeRetryDelay            = time.Second
 	minStandbySweepInterval    = 30 * time.Second
 	probeUserAgent             = "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0"
@@ -523,16 +524,16 @@ func (s *ipSelector) runAutoSwitchLoop(ctx context.Context, interval, maxLatency
 			badSlowProbes = 0
 			lastActiveIP = cur
 		}
-		if s.tryPromoteStandby(ctx, switchRequest{
+		if switched, ran := s.tryPromoteStandby(ctx, switchRequest{
 			curIP:       cur,
 			hardFail:    true,
 			bypassDwell: true,
 			maxLatency:  maxLatency,
-		}, probe) {
+		}, probe); switched {
 			badErrProbes = 0
 			badSlowProbes = 0
 			lastActiveIP = s.Current()
-		} else if badErrProbes < 1 {
+		} else if ran && badErrProbes < 1 {
 			badErrProbes = 1
 		}
 	}
@@ -592,14 +593,14 @@ func (s *ipSelector) runAutoSwitchLoop(ctx context.Context, interval, maxLatency
 				}
 			}
 			if count >= threshold {
-				if s.tryPromoteStandby(ctx, switchRequest{
+				if switched, _ := s.tryPromoteStandby(ctx, switchRequest{
 					curIP:          cur,
 					hardFail:       err != nil,
 					bypassDwell:    err != nil && s.isLiveDegraded(cur),
 					activeCleanEOF: errors.Is(err, errCleanPostTLSEOF),
 					curLat:         lat,
 					maxLatency:     maxLatency,
-				}, probe) {
+				}, probe); switched {
 					badErrProbes = 0
 					badSlowProbes = 0
 					lastActiveIP = s.Current()
@@ -609,21 +610,29 @@ func (s *ipSelector) runAutoSwitchLoop(ctx context.Context, interval, maxLatency
 	}
 }
 
-func (s *ipSelector) tryPromoteStandby(ctx context.Context, req switchRequest, probe probeFunc) bool {
+func (s *ipSelector) tryPromoteStandby(ctx context.Context, req switchRequest, probe probeFunc) (switched bool, ran bool) {
+	if ctx.Err() != nil {
+		return false, false
+	}
 	if !req.bypassDwell && !s.canLatencySwitch() {
-		return false
+		return false, false
 	}
 	if !s.canRunSweep() {
-		return false
+		return false, false
 	}
+	sweepCtx, sweepCancel := context.WithTimeout(ctx, standbySweepTimeout)
+	defer sweepCancel()
 	var tlsFallbackCand string
 	var tlsFallbackLat time.Duration
 	for _, cand := range s.StandbyCandidates(req.curIP) {
-		if ctx.Err() != nil {
-			return false
+		if sweepCtx.Err() != nil {
+			break
 		}
-		lat, err := probe(ctx, cand)
+		lat, err := probe(sweepCtx, cand)
 		if err != nil {
+			if ctx.Err() != nil {
+				return false, false
+			}
 			if errors.Is(err, errCleanPostTLSEOF) {
 				if req.hardFail && tlsFallbackCand == "" {
 					tlsFallbackCand = cand
@@ -649,16 +658,16 @@ func (s *ipSelector) tryPromoteStandby(ctx context.Context, req switchRequest, p
 		if req.hardFail {
 			reason = fmt.Sprintf("active failed; standby spoof-verified %v", lat.Round(time.Millisecond))
 		}
-		return s.Promote(req.curIP, cand, req.hardFail, reason)
+		return s.Promote(req.curIP, cand, req.hardFail, reason), true
 	}
 	if req.hardFail && !req.activeCleanEOF && tlsFallbackCand != "" {
 		reason := "active failed; standby TLS-verified (clean EOF on HTTP)"
 		if tlsFallbackLat > 0 {
 			reason = fmt.Sprintf("active failed; standby TLS-verified %v (clean EOF on HTTP)", tlsFallbackLat.Round(time.Millisecond))
 		}
-		return s.Promote(req.curIP, tlsFallbackCand, true, reason)
+		return s.Promote(req.curIP, tlsFallbackCand, true, reason), true
 	}
-	return false
+	return false, true
 }
 
 func newProbeUTLSConn(conn net.Conn, serverName string, roots *x509.CertPool) (*utls.UConn, error) {

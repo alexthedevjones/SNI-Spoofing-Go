@@ -164,14 +164,6 @@ func TCPAckNum(raw []byte) uint32 {
 	return binary.BigEndian.Uint32(raw[off+8 : off+12])
 }
 
-func SetTCPAckNum(raw []byte, ack uint32) {
-	off := tcpOffset(raw)
-	if len(raw) < off+12 {
-		return
-	}
-	binary.BigEndian.PutUint32(raw[off+8:off+12], ack)
-}
-
 func TCPDataOffset(raw []byte) int {
 	off := tcpOffset(raw)
 	if len(raw) < off+13 {

@@ -36,9 +36,11 @@ type FakeTcpInjector struct {
 	shutdown  atomic.Bool
 	closeOnce sync.Once
 
-	// sendMu serializes sends on the WinDivert handle. Normal reinjection happens
-	// from the Recv goroutine; fake injection runs on a dedicated goroutine.
+	// sendMu serializes sends and closes on the WinDivert handle. Normal reinjection
+	// happens from the Recv goroutine; fake injection runs on a dedicated goroutine.
 	sendMu sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
 }
 
 func NewFakeTcpInjector(interfaceIP string, connectIPv4s []string, connectPort uint16, mode InjectorMode) (TCPInjector, error) {
@@ -58,7 +60,10 @@ func newActiveWinDivertInjector(interfaceIP string, connectIPv4s []string, conne
 		log.Printf("injector: fallback MSS %d", fallbackTCPPayloadMax)
 	}
 
-	filter := BuildConnectWinDivertFilterAny(connectIPv4s, connectPort)
+	filter, err := BuildConnectWinDivertFilterAny(connectIPv4s, connectPort)
+	if err != nil {
+		return nil, err
+	}
 
 	return &FakeTcpInjector{
 		recvBuf:       make([]byte, winDivertRecvBufMax),
@@ -79,13 +84,16 @@ func (f *FakeTcpInjector) Start() error {
 		return nil
 	}
 	log.Printf("injector: WinDivert ready")
-	if f.shutdown.Load() {
+	f.sendMu.Lock()
+	if f.shutdown.Load() || f.closed {
+		f.sendMu.Unlock()
 		_ = wd.Close()
 		f.injectorOpenErr = errors.New("injector shut down during open")
 		close(f.injectorReady)
 		return nil
 	}
 	f.wd = wd
+	f.sendMu.Unlock()
 	close(f.injectorReady)
 
 	var backoff time.Duration
@@ -121,17 +129,23 @@ func (f *FakeTcpInjector) WaitInjectorReady() error {
 func (f *FakeTcpInjector) Close() {
 	f.shutdown.Store(true)
 	f.closeOnce.Do(func() {
-		if f.wd != nil {
-			_ = f.wd.Close()
+		f.sendMu.Lock()
+		f.closed = true
+		wd := f.wd
+		f.sendMu.Unlock()
+		f.wg.Wait()
+		if wd != nil {
+			_ = wd.Close()
 		}
 	})
 }
 
 func (f *FakeTcpInjector) sendPacket(raw []byte, addr *godivert.Address) error {
-	if f.shutdown.Load() {
+	f.sendMu.Lock()
+	if f.closed || f.wd == nil {
+		f.sendMu.Unlock()
 		return nil
 	}
-	f.sendMu.Lock()
 	_, err := f.wd.Send(raw, addr)
 	f.sendMu.Unlock()
 	if err != nil && !f.shutdown.Load() {
@@ -144,6 +158,7 @@ func (f *FakeTcpInjector) sendPacket(raw []byte, addr *godivert.Address) error {
 // handshake ACK is reinjected. Divert uses separate recv/send overlapped events,
 // so this can run without blocking the Recv loop.
 func (f *FakeTcpInjector) runFakeInjection(rawCopy []byte, addr *godivert.Address, conn *FakeInjectiveConnection) {
+	defer f.wg.Done()
 	defer conn.FakeInjectInProgress.Store(false)
 
 	time.Sleep(1 * time.Millisecond)
@@ -323,6 +338,13 @@ func (f *FakeTcpInjector) onOutboundPacket(raw []byte, addr *godivert.Address, c
 		rawCopy := make([]byte, len(raw))
 		copy(rawCopy, raw)
 		addrCopy := *addr
+		f.sendMu.Lock()
+		if f.closed {
+			f.sendMu.Unlock()
+			return
+		}
+		f.wg.Add(1)
+		f.sendMu.Unlock()
 		conn.FakeInjectInProgress.Store(true)
 		go f.runFakeInjection(rawCopy, &addrCopy, conn)
 		return

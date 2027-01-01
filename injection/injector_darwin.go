@@ -34,7 +34,6 @@ type FakeTcpInjector struct {
 
 	Connections sync.Map // connection.ConnID -> *FakeInjectiveConnection
 	byLocalPort sync.Map // uint16 -> *FakeInjectiveConnection
-	connectIP   string
 	connectPort uint16
 	nicMTU      int
 	bufLen      int
@@ -46,6 +45,8 @@ type FakeTcpInjector struct {
 	injectorOpenErr error
 	closeOnce       sync.Once
 	sendMu          sync.Mutex
+	closed          bool
+	wg              sync.WaitGroup
 }
 
 func NewFakeTcpInjector(interfaceIP string, connectIPv4s []string, connectPort uint16, mode InjectorMode) (TCPInjector, error) {
@@ -55,7 +56,6 @@ func NewFakeTcpInjector(interfaceIP string, connectIPv4s []string, connectPort u
 	if len(connectIPv4s) == 0 {
 		return nil, fmt.Errorf("no upstream IPv4 addresses")
 	}
-	connectIP := connectIPv4s[0]
 
 	ifaceName, err := interfaceNameForIPv4(interfaceIP)
 	if err != nil {
@@ -75,7 +75,7 @@ func NewFakeTcpInjector(interfaceIP string, connectIPv4s []string, connectPort u
 		cancel()
 		return nil, err
 	}
-	if err := setBPFFilter(fd, linkLen, connectIPv4s); err != nil {
+	if err := setBPFFilter(fd, linkLen, connectIPv4s, connectPort); err != nil {
 		log.Printf("bpf: filter not installed (%v); filtering in userspace", err)
 	}
 
@@ -90,7 +90,6 @@ func NewFakeTcpInjector(interfaceIP string, connectIPv4s []string, connectPort u
 		dlt:           dlt,
 		linkLen:       linkLen,
 		localIP:       interfaceIP,
-		connectIP:     connectIP,
 		connectPort:   connectPort,
 		nicMTU:        mtu,
 		bufLen:        bufLen,
@@ -103,12 +102,13 @@ func NewFakeTcpInjector(interfaceIP string, connectIPv4s []string, connectPort u
 // Start runs the BPF read loop until the injector is closed. It is invoked on its own goroutine.
 func (f *FakeTcpInjector) Start() error {
 	close(f.injectorReady)
+	fd := f.bpfFd
 	buf := make([]byte, f.bufLen)
 	for {
 		if f.ctx.Err() != nil {
 			return nil
 		}
-		n, err := unix.Read(f.bpfFd, buf)
+		n, err := unix.Read(fd, buf)
 		if err != nil {
 			if err == unix.EINTR || err == unix.EAGAIN {
 				continue
@@ -134,9 +134,14 @@ func (f *FakeTcpInjector) WaitInjectorReady() error {
 func (f *FakeTcpInjector) Close() {
 	f.closeOnce.Do(func() {
 		f.cancel()
-		if f.bpfFd >= 0 {
-			unix.Close(f.bpfFd)
-			f.bpfFd = -1
+		f.sendMu.Lock()
+		f.closed = true
+		fd := f.bpfFd
+		f.bpfFd = -1
+		f.sendMu.Unlock()
+		f.wg.Wait()
+		if fd >= 0 {
+			unix.Close(fd)
 		}
 	})
 }
@@ -327,6 +332,13 @@ func (f *FakeTcpInjector) onOutboundPacket(raw []byte, conn *FakeInjectiveConnec
 		}
 		rawCopy := make([]byte, len(raw))
 		copy(rawCopy, raw)
+		f.sendMu.Lock()
+		if f.closed {
+			f.sendMu.Unlock()
+			return
+		}
+		f.wg.Add(1)
+		f.sendMu.Unlock()
 		conn.FakeInjectInProgress.Store(true)
 		go f.runFakeInjection(rawCopy, conn)
 		return
@@ -338,6 +350,7 @@ func (f *FakeTcpInjector) onOutboundPacket(raw []byte, conn *FakeInjectiveConnec
 // runFakeInjection sends the wrong-seq fake ClientHello off the read-loop goroutine. It does not
 // hold conn.Mu during inject/sleep so the loop can still observe the post-fake inbound ACK.
 func (f *FakeTcpInjector) runFakeInjection(rawCopy []byte, conn *FakeInjectiveConnection) {
+	defer f.wg.Done()
 	defer conn.FakeInjectInProgress.Store(false)
 
 	time.Sleep(1 * time.Millisecond)
@@ -409,6 +422,9 @@ func (f *FakeTcpInjector) sendRawPacket(rawIP []byte) error {
 	frame := buildFrame(hdr, rawIP)
 	f.sendMu.Lock()
 	defer f.sendMu.Unlock()
+	if f.closed || f.bpfFd < 0 {
+		return errInjectionCanceled
+	}
 	_, err := unix.Write(f.bpfFd, frame)
 	return err
 }

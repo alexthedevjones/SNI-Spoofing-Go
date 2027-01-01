@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"sni-spoofing-go/helper"
+	"sni-spoofing-go/privilege"
 )
 
 func runHelperMode() {
@@ -23,7 +24,16 @@ func runHelperMode() {
 		fmt.Fprintln(os.Stderr, "helper flags:", err)
 		os.Exit(2)
 	}
+	if ok, err := privilege.IsElevated(); err != nil || !ok {
+		fmt.Fprintf(os.Stderr, "helper requires elevated privileges; please %s.\n", privilege.Hint())
+		os.Exit(1)
+	}
 	if token == "" && tokenFile != "" {
+		fi, err := os.Lstat(tokenFile)
+		if err != nil || !fi.Mode().IsRegular() {
+			fmt.Fprintln(os.Stderr, "helper token-file must be a regular file")
+			os.Exit(2)
+		}
 		b, err := os.ReadFile(tokenFile)
 		_ = os.Remove(tokenFile)
 		if err != nil {

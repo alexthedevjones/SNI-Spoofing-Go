@@ -391,8 +391,6 @@ func (s *server) stopAll(quiet bool) error {
 	testCancel := s.testCancelFn
 	proxyDone := s.doneCh
 	testDone := s.testDoneCh
-	s.cancelFn = nil
-	s.testCancelFn = nil
 	s.mu.Unlock()
 
 	if proxyCancel != nil {
@@ -401,27 +399,32 @@ func (s *server) stopAll(quiet bool) error {
 	if testCancel != nil {
 		testCancel()
 	}
-	s.waitForDone(proxyDone, quiet, "proxy goroutine slow to exit; proceeding")
-	s.waitForDone(testDone, quiet, "test goroutine slow to exit; proceeding")
+	proxyStopped := s.waitForDone(proxyDone, quiet, "proxy goroutine slow to exit; proceeding")
+	testStopped := s.waitForDone(testDone, quiet, "test goroutine slow to exit; proceeding")
 	if !quiet {
 		s.emit("status", s.status())
+	}
+	if !quiet && (!proxyStopped || !testStopped) {
+		return errors.New("timed out waiting for worker to stop; retry Stop")
 	}
 	return nil
 }
 
-func (s *server) waitForDone(done chan struct{}, quiet bool, warnMsg string) {
+func (s *server) waitForDone(done chan struct{}, quiet bool, warnMsg string) bool {
 	if done == nil {
-		return
+		return true
 	}
 	t := time.NewTimer(2 * time.Second)
+	defer t.Stop()
 	select {
 	case <-done:
+		return true
 	case <-t.C:
 		if !quiet {
 			s.emit("log", guiapi.LogEvent{Level: "warn", Message: warnMsg})
 		}
+		return false
 	}
-	t.Stop()
 }
 
 func (s *server) runTest(cfg guiapi.ProxyConfig) (guiapi.TestSummary, error) {

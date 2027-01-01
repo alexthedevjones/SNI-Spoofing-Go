@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -66,8 +65,7 @@ type FakeTcpInjector struct {
 	nicMTU           int
 	nfqueueNum       uint16
 	fwMark           int
-	fwRulePref       int
-	fwRuleTable      string
+	fwRules          []fwRouteRule
 	iptablesDelRules [][]string
 	ctx              context.Context
 	cancel           context.CancelFunc
@@ -252,40 +250,54 @@ func netlinkRecvBufFromSysctl() int {
 	return desiredNetlinkRcvBuf
 }
 
+type fwRouteRule struct {
+	pref  int
+	table string
+}
+
 func (f *FakeTcpInjector) ensureMarkedRoute() error {
 	mark := fmt.Sprintf("0x%x", f.fwMark)
-	if err := runCmd("ip", "route", "get", f.connectIP, "mark", mark); err == nil {
-		return nil
-	}
-
-	table, err := routeTableForDestination(f.connectIP)
-	if err != nil {
-		return err
-	}
-	if table == "" {
-		return errors.New("marked route is unreachable and active route has no table")
-	}
-
+	addedTables := make(map[string]struct{})
 	basePref := 12000 + int(f.nfqueueNum%500)
-	var addErr error
-	for i := 0; i < 500; i++ {
-		pref := 12000 + ((basePref - 12000 + i) % 500)
-		prefStr := strconv.Itoa(pref)
-		addErr = runCmd("ip", "rule", "add", "pref", prefStr, "fwmark", mark, "lookup", table)
-		if addErr == nil {
-			f.fwRulePref = pref
-			f.fwRuleTable = table
-			break
+
+	for _, ip := range f.connectIPs {
+		if err := runCmd("ip", "route", "get", ip, "mark", mark); err == nil {
+			continue
+		}
+		table, err := routeTableForDestination(ip)
+		if err != nil {
+			f.cleanupMarkedRoute()
+			return err
+		}
+		if table == "" {
+			f.cleanupMarkedRoute()
+			return fmt.Errorf("marked route for %s is unreachable and active route has no table", ip)
+		}
+		if _, already := addedTables[table]; !already {
+			var addedPref int
+			var addErr error
+			for i := 0; i < 500; i++ {
+				pref := 12000 + ((basePref - 12000 + i) % 500)
+				prefStr := strconv.Itoa(pref)
+				addErr = runCmd("ip", "rule", "add", "pref", prefStr, "fwmark", mark, "lookup", table)
+				if addErr == nil {
+					addedPref = pref
+					break
+				}
+			}
+			if addedPref == 0 {
+				f.cleanupMarkedRoute()
+				return addErr
+			}
+			f.fwRules = append(f.fwRules, fwRouteRule{pref: addedPref, table: table})
+			addedTables[table] = struct{}{}
+			log.Printf("route: fwmark %s lookup %s pref %d", mark, table, addedPref)
+		}
+		if err := runCmd("ip", "route", "get", ip, "mark", mark); err != nil {
+			f.cleanupMarkedRoute()
+			return fmt.Errorf("marked route for %s still unreachable after adding rule: %w", ip, err)
 		}
 	}
-	if f.fwRulePref == 0 {
-		return addErr
-	}
-	if err := runCmd("ip", "route", "get", f.connectIP, "mark", mark); err != nil {
-		f.cleanupMarkedRoute()
-		return fmt.Errorf("marked route still unreachable after adding rule: %w", err)
-	}
-	log.Printf("route: fwmark %s lookup %s pref %d", mark, table, f.fwRulePref)
 	return nil
 }
 
@@ -331,16 +343,20 @@ func routeTableFromRouteGet(out string) string {
 }
 
 func (f *FakeTcpInjector) cleanupMarkedRoute() {
-	if f.fwRulePref == 0 || f.fwRuleTable == "" {
+	if len(f.fwRules) == 0 {
 		return
 	}
 	mark := fmt.Sprintf("0x%x", f.fwMark)
-	runCmd("ip", "rule", "del",
-		"pref", strconv.Itoa(f.fwRulePref),
-		"fwmark", mark,
-		"lookup", f.fwRuleTable)
-	f.fwRulePref = 0
-	f.fwRuleTable = ""
+	for i := len(f.fwRules) - 1; i >= 0; i-- {
+		r := f.fwRules[i]
+		if err := runCmd("ip", "rule", "del",
+			"pref", strconv.Itoa(r.pref),
+			"fwmark", mark,
+			"lookup", r.table); err != nil {
+			log.Printf("warn: cleanup ip rule (pref %d fwmark %s lookup %s): %v", r.pref, mark, r.table, err)
+		}
+	}
+	f.fwRules = nil
 }
 
 func (f *FakeTcpInjector) installIptablesRule(args []string) error {
@@ -409,7 +425,9 @@ func (f *FakeTcpInjector) setupIptables() error {
 
 func (f *FakeTcpInjector) cleanupIptables() {
 	for i := len(f.iptablesDelRules) - 1; i >= 0; i-- {
-		_ = runCmd("iptables", f.iptablesDelRules[i]...)
+		if err := runCmd("iptables", f.iptablesDelRules[i]...); err != nil {
+			log.Printf("warn: cleanup iptables %v: %v", f.iptablesDelRules[i], err)
+		}
 	}
 	f.iptablesDelRules = nil
 }

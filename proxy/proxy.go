@@ -33,6 +33,7 @@ const (
 	firstClientHelloTimeout = 10 * time.Second
 	halfCloseDrainTimeout   = 2 * time.Second
 	multiIPDialTimeout      = 4 * time.Second
+	multiIPDialTotalTimeout = 15 * time.Second
 	maxConcurrentConns      = 512
 	StartReadyTimeout       = 15 * time.Second
 	minTemplatePoolSize     = 4
@@ -267,22 +268,6 @@ func newFakeConn(
 	return conn
 }
 
-func candidateConnectIPs(cfg *config.Config) []string {
-	if len(cfg.ConnectIPv4s) == 0 {
-		return []string{cfg.ConnectIP}
-	}
-	ips := make([]string, 0, len(cfg.ConnectIPv4s))
-	if cfg.ConnectIP != "" {
-		ips = append(ips, cfg.ConnectIP)
-	}
-	for _, ip := range cfg.ConnectIPv4s {
-		if ip != "" && ip != cfg.ConnectIP {
-			ips = append(ips, ip)
-		}
-	}
-	return ips
-}
-
 func handleConnectionToIP(
 	ctx context.Context,
 	incomingSock net.Conn,
@@ -366,11 +351,12 @@ func handleConnection(
 		}()
 	}
 
-	var candidates []string
-	if switcher != nil {
-		candidates = switcher.OrderedCandidates()
-	} else {
-		candidates = candidateConnectIPs(cfg)
+	candidates := switcher.OrderedCandidates()
+	dialLoopCtx := ctx
+	var dialLoopCancel context.CancelFunc
+	if len(candidates) > 1 {
+		dialLoopCtx, dialLoopCancel = context.WithTimeout(ctx, multiIPDialTotalTimeout)
+		defer dialLoopCancel()
 	}
 	var dialErr error
 	var usedIP string
@@ -378,10 +364,16 @@ func handleConnection(
 		if ctx.Err() != nil {
 			return
 		}
-		dialCtx := ctx
+		if dialLoopCtx.Err() != nil {
+			if dialErr == nil {
+				dialErr = dialLoopCtx.Err()
+			}
+			break
+		}
+		dialCtx := dialLoopCtx
 		var dialCancel context.CancelFunc
 		if len(candidates) > 1 {
-			dialCtx, dialCancel = context.WithTimeout(ctx, multiIPDialTimeout)
+			dialCtx, dialCancel = context.WithTimeout(dialLoopCtx, multiIPDialTimeout)
 		}
 		outgoingSock, conn, _, dialErr = dialOutgoing(
 			dialCtx, interfaceIPv4, targetIP, cfg.ConnectPort,
@@ -394,9 +386,10 @@ func handleConnection(
 			usedIP = targetIP
 			break
 		}
-		if switcher != nil {
-			switcher.RecordFailure(targetIP)
+		if ctx.Err() != nil {
+			return
 		}
+		switcher.RecordFailure(targetIP)
 		if !opts.Quiet {
 			logger.Printf("warn: connect %s:%d failed: %v", targetIP, cfg.ConnectPort, dialErr)
 		}
@@ -655,7 +648,7 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 					// Idle browser preconnect socket: fall through to normal relay
 					// without closing or blaming the upstream IP.
 				} else {
-					if kind == "reset" && !clientDone.Load() && onHandshakeResult != nil {
+					if (kind == "reset" || kind == "") && !clientDone.Load() && onHandshakeResult != nil {
 						onHandshakeResult(false)
 					}
 					serverExitedEarly = true
@@ -688,7 +681,7 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 			if onHandshakeResult != nil {
 				onHandshakeResult(false)
 			}
-		} else if !pk.isAlert && !pk.isTruncated && !asyncPk.isAlert && !asyncPk.isTruncated && !hrrFailed.Load() {
+		} else if totalBytes > 0 && !pk.isAlert && !pk.isTruncated && !asyncPk.isAlert && !asyncPk.isTruncated && !hrrFailed.Load() {
 			if onHandshakeResult != nil {
 				onHandshakeResult(true)
 			}
@@ -712,6 +705,9 @@ func peekServerHelloPrefix(outgoingSock net.Conn, timeout time.Duration, peerDon
 		_ = outgoingSock.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
 	} else {
 		_ = outgoingSock.SetReadDeadline(time.Now().Add(timeout))
+		if peerDone != nil && peerDone.Load() {
+			_ = outgoingSock.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
+		}
 	}
 	defer func() {
 		if peerDone != nil && peerDone.Load() {
@@ -751,18 +747,22 @@ func peekServerHelloPrefix(outgoingSock net.Conn, timeout time.Duration, peerDon
 // Returns (continueRelay, ch2Sent). A client Alert returns (true, false) when
 // forwarded cleanly so the relay drains without marking the IP healthy.
 func forwardHRRClientHello2(incomingSock, outgoingSock net.Conn, serverDone *atomic.Bool, opts Options, logger *log.Logger) (bool, bool) {
+	applyDoneDeadline := func() {
+		if _, ok := incomingSock.(interface{ CloseWrite() error }); ok {
+			_ = incomingSock.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
+		} else {
+			_ = incomingSock.SetReadDeadline(time.Now())
+		}
+	}
 	if serverDone != nil && serverDone.Load() {
 		return false, false
 	}
 	_ = incomingSock.SetReadDeadline(time.Now().Add(firstClientHelloTimeout))
+	if serverDone != nil && serverDone.Load() {
+		applyDoneDeadline()
+		return false, false
+	}
 	defer func() {
-		applyDoneDeadline := func() {
-			if _, ok := incomingSock.(interface{ CloseWrite() error }); ok {
-				_ = incomingSock.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
-			} else {
-				_ = incomingSock.SetReadDeadline(time.Now())
-			}
-		}
 		if serverDone != nil && serverDone.Load() {
 			applyDoneDeadline()
 			return

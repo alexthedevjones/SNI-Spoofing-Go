@@ -1,9 +1,11 @@
 package proxy
 
 import (
+	"strings"
 	"testing"
 	"time"
 
+	"sni-spoofing-go/config"
 	"sni-spoofing-go/injection"
 )
 
@@ -103,5 +105,19 @@ func TestParseInjectorMode(t *testing.T) {
 		if !tc.wantErr && got != tc.want {
 			t.Fatalf("ParseInjectorMode(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestFormatRecommendedCLIWindowsPathWithSpaces(t *testing.T) {
+	cfg := &config.Config{
+		ConnectIP:   "104.19.229.21",
+		ConnectPort: 443,
+		FakeSNI:     "hcaptcha.com",
+	}
+	tc := MatrixCase{UTLS: "firefox", FakeRepeat: 1}
+	got := FormatRecommendedCLI(`C:\Program Files\SNI\sni-spoofing.exe`, cfg, injection.InjectorModeActive, tc)
+	wantPrefix := `"C:\Program Files\SNI\sni-spoofing.exe" `
+	if !strings.HasPrefix(got, wantPrefix) {
+		t.Fatalf("got %q, want prefix %q", got, wantPrefix)
 	}
 }

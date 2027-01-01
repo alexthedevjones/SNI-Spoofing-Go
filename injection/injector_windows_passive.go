@@ -30,6 +30,8 @@ type passiveWinDivertInjector struct {
 	shutdown        atomic.Bool
 	closeOnce       sync.Once
 	sendMu          sync.Mutex
+	closed          bool
+	wg              sync.WaitGroup
 }
 
 func newPassiveWinDivertInjector(interfaceIP string, connectIPv4s []string, connectPort uint16) (TCPInjector, error) {
@@ -40,10 +42,14 @@ func newPassiveWinDivertInjector(interfaceIP string, connectIPv4s []string, conn
 	if mtu == 0 {
 		log.Printf("injector: fallback MSS %d", fallbackTCPPayloadMax)
 	}
+	filter, err := BuildConnectWinDivertFilterAny(connectIPv4s, connectPort)
+	if err != nil {
+		return nil, err
+	}
 	return &passiveWinDivertInjector{
 		recvBuf:       make([]byte, winDivertRecvBufMax),
 		nicMTU:        mtu,
-		filter:        BuildConnectWinDivertFilterAny(connectIPv4s, connectPort),
+		filter:        filter,
 		injectorReady: make(chan struct{}),
 	}, nil
 }
@@ -62,16 +68,18 @@ func (f *passiveWinDivertInjector) Start() error {
 		close(f.injectorReady)
 		return nil
 	}
-	if f.shutdown.Load() {
+	f.sendMu.Lock()
+	if f.shutdown.Load() || f.closed {
+		f.sendMu.Unlock()
 		_ = sniff.Close()
 		_ = inject.Close()
 		f.injectorOpenErr = fmt.Errorf("injector shut down during open")
 		close(f.injectorReady)
 		return nil
 	}
-
 	f.sniff = sniff
 	f.inject = inject
+	f.sendMu.Unlock()
 	log.Printf("injector: WinDivert passive ready")
 	close(f.injectorReady)
 
@@ -108,11 +116,17 @@ func (f *passiveWinDivertInjector) WaitInjectorReady() error {
 func (f *passiveWinDivertInjector) Close() {
 	f.shutdown.Store(true)
 	f.closeOnce.Do(func() {
-		if f.sniff != nil {
-			_ = f.sniff.Close()
+		f.sendMu.Lock()
+		f.closed = true
+		sniff := f.sniff
+		inject := f.inject
+		f.sendMu.Unlock()
+		if sniff != nil {
+			_ = sniff.Close()
 		}
-		if f.inject != nil {
-			_ = f.inject.Close()
+		f.wg.Wait()
+		if inject != nil {
+			_ = inject.Close()
 		}
 	})
 }
@@ -132,12 +146,13 @@ func (f *passiveWinDivertInjector) UnregisterConn(conn *FakeInjectiveConnection)
 }
 
 func (f *passiveWinDivertInjector) sendPacket(raw []byte) error {
-	if f.shutdown.Load() {
-		return nil
-	}
 	var addr godivert.Address
 	addr.SetOutbound(true)
 	f.sendMu.Lock()
+	if f.closed || f.inject == nil {
+		f.sendMu.Unlock()
+		return nil
+	}
 	_, err := f.inject.Send(raw, &addr)
 	f.sendMu.Unlock()
 	if err != nil && !f.shutdown.Load() {
@@ -320,6 +335,13 @@ func (f *passiveWinDivertInjector) onOutboundPacket(raw []byte, conn *FakeInject
 		}
 		rawCopy := make([]byte, len(raw))
 		copy(rawCopy, raw)
+		f.sendMu.Lock()
+		if f.closed {
+			f.sendMu.Unlock()
+			return
+		}
+		f.wg.Add(1)
+		f.sendMu.Unlock()
 		conn.FakeInjectInProgress.Store(true)
 		go f.runFakeInjection(rawCopy, conn)
 		return
@@ -329,6 +351,7 @@ func (f *passiveWinDivertInjector) onOutboundPacket(raw []byte, conn *FakeInject
 }
 
 func (f *passiveWinDivertInjector) runFakeInjection(rawCopy []byte, conn *FakeInjectiveConnection) {
+	defer f.wg.Done()
 	defer conn.FakeInjectInProgress.Store(false)
 
 	time.Sleep(1 * time.Millisecond)

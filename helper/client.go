@@ -29,6 +29,7 @@ type Client struct {
 	handler EventHandler
 
 	mu      sync.Mutex
+	writeMu sync.Mutex
 	conn    net.Conn
 	enc     *json.Encoder
 	nextID  int
@@ -62,8 +63,14 @@ func Dial(ctx context.Context, addr, token string, handler EventHandler) (*Clien
 	return c, nil
 }
 
+func (c *Client) send(env Envelope) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.enc.Encode(env)
+}
+
 func (c *Client) authenticate(dec *json.Decoder) error {
-	if err := c.enc.Encode(Envelope{Type: MsgAuth, Token: c.token}); err != nil {
+	if err := c.send(Envelope{Type: MsgAuth, Token: c.token}); err != nil {
 		return err
 	}
 	var resp Envelope
@@ -158,7 +165,7 @@ func (c *Client) Close() error {
 	if !c.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	_ = c.enc.Encode(Envelope{Type: MsgShutdown})
+	_ = c.send(Envelope{Type: MsgShutdown})
 	c.conn.Close()
 	select {
 	case <-c.readDone:
@@ -198,7 +205,7 @@ func (c *Client) call(ctx context.Context, method string, params any, result any
 		c.mu.Unlock()
 	}()
 
-	if err := c.enc.Encode(Envelope{Type: MsgRequest, ID: id, Method: method, Params: rawParams}); err != nil {
+	if err := c.send(Envelope{Type: MsgRequest, ID: id, Method: method, Params: rawParams}); err != nil {
 		return err
 	}
 

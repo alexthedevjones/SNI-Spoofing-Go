@@ -1,21 +1,21 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"bufio"
-	"crypto/x509"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -106,12 +106,12 @@ func TestIPSelector_ActiveProbingSkipsBrokenStandbyAndEnforcesHysteresisAndThrot
 	}
 
 	// Hard failure with bypassDwell on IP #1 should skip broken IP #2 and promote spoof-verified IP #3.
-	if !sel.tryPromoteStandby(context.Background(), switchRequest{
+	if switched, ran := sel.tryPromoteStandby(context.Background(), switchRequest{
 		curIP:       "104.1.1.1",
 		hardFail:    true,
 		bypassDwell: true,
 		maxLatency:  2 * time.Second,
-	}, probe) {
+	}, probe); !switched || !ran {
 		t.Fatalf("expected promotion to 104.1.1.3")
 	}
 	if got := sel.Current(); got != "104.1.1.3" {
@@ -124,13 +124,13 @@ func TestIPSelector_ActiveProbingSkipsBrokenStandbyAndEnforcesHysteresisAndThrot
 		calls++
 		return 50 * time.Millisecond, nil
 	}
-	if sel.tryPromoteStandby(context.Background(), switchRequest{
+	if switched, ran := sel.tryPromoteStandby(context.Background(), switchRequest{
 		curIP:       "104.1.1.3",
 		hardFail:    true,
 		bypassDwell: true,
 		maxLatency:  2 * time.Second,
-	}, countingProbe) {
-		t.Fatalf("expected sweep throttled within minStandbySweepInterval")
+	}, countingProbe); switched || ran {
+		t.Fatalf("expected sweep throttled within minStandbySweepInterval (switched=%v ran=%v)", switched, ran)
 	}
 	if calls != 0 {
 		t.Fatalf("expected 0 probe calls while throttled, got %d", calls)
@@ -143,35 +143,35 @@ func TestIPSelector_ActiveProbingSkipsBrokenStandbyAndEnforcesHysteresisAndThrot
 
 	// Periodic hardFail (bypassDwell=false) is also blocked during dwell cooldown.
 	now = now.Add(minStandbySweepInterval + time.Second)
-	if sel.tryPromoteStandby(context.Background(), switchRequest{
+	if switched, _ := sel.tryPromoteStandby(context.Background(), switchRequest{
 		curIP:       "104.1.1.3",
 		hardFail:    true,
 		bypassDwell: false,
 		maxLatency:  2 * time.Second,
-	}, countingProbe) {
+	}, countingProbe); switched {
 		t.Fatalf("expected periodic hardFail switch blocked during dwell cooldown")
 	}
 
 	// Latency-only switch blocked during hysteresis cooldown even after sweep throttle passes.
-	if sel.tryPromoteStandby(context.Background(), switchRequest{
+	if switched, _ := sel.tryPromoteStandby(context.Background(), switchRequest{
 		curIP:       "104.1.1.3",
 		hardFail:    false,
 		bypassDwell: false,
 		curLat:      2500 * time.Millisecond,
 		maxLatency:  2 * time.Second,
-	}, countingProbe) {
+	}, countingProbe); switched {
 		t.Fatalf("expected latency switch blocked during hysteresis cooldown")
 	}
 
 	// After hysteresis cooldown expires, a meaningfully faster standby should be promoted.
 	now = now.Add(switchHysteresisCooldown + time.Second)
-	if !sel.tryPromoteStandby(context.Background(), switchRequest{
+	if switched, _ := sel.tryPromoteStandby(context.Background(), switchRequest{
 		curIP:       "104.1.1.3",
 		hardFail:    false,
 		bypassDwell: false,
 		curLat:      2500 * time.Millisecond,
 		maxLatency:  2 * time.Second,
-	}, countingProbe) {
+	}, countingProbe); !switched {
 		t.Fatalf("expected latency switch after hysteresis cooldown")
 	}
 }
@@ -615,7 +615,7 @@ func TestIPSelector_StandbyCleanPostTLSEOFNotPenalizedAndFallback(t *testing.T) 
 
 	// 104.1.1.2 returns errCleanPostTLSEOF; 104.1.1.3 returns full HTTP pass.
 	// Should prefer 104.1.1.3 AND not penalize 104.1.1.2.
-	ok := sel.tryPromoteStandby(context.Background(), switchRequest{
+	ok, _ := sel.tryPromoteStandby(context.Background(), switchRequest{
 		curIP:       "104.1.1.1",
 		hardFail:    true,
 		bypassDwell: true,
@@ -637,7 +637,7 @@ func TestIPSelector_StandbyCleanPostTLSEOFNotPenalizedAndFallback(t *testing.T) 
 
 	// If ALL standbys return errCleanPostTLSEOF on hardFail, promote the first TLS-verified fallback.
 	now = now.Add(minStandbySweepInterval + time.Second)
-	ok = sel.tryPromoteStandby(context.Background(), switchRequest{
+	ok, _ = sel.tryPromoteStandby(context.Background(), switchRequest{
 		curIP:       "104.1.1.3",
 		hardFail:    true,
 		bypassDwell: true,
@@ -651,7 +651,7 @@ func TestIPSelector_StandbyCleanPostTLSEOFNotPenalizedAndFallback(t *testing.T) 
 
 	// When the active IP itself failed ONLY with errCleanPostTLSEOF, do NOT ping-pong to another errCleanPostTLSEOF standby.
 	now = now.Add(minStandbySweepInterval + time.Second)
-	ok = sel.tryPromoteStandby(context.Background(), switchRequest{
+	ok, _ = sel.tryPromoteStandby(context.Background(), switchRequest{
 		curIP:          "104.1.1.2",
 		hardFail:       true,
 		bypassDwell:    true,
@@ -975,4 +975,108 @@ type seqReadConn struct {
 
 func (c *seqReadConn) Read(p []byte) (int, error) {
 	return c.onRead(p)
+}
+
+func TestRelayNonFragmentedEarlyEmptyEOFFails(t *testing.T) {
+	clientLocal, clientPeer := net.Pipe()
+	serverLocal, serverPeer := net.Pipe()
+	defer clientLocal.Close()
+	defer clientPeer.Close()
+	defer serverLocal.Close()
+	defer serverPeer.Close()
+
+	// Server immediately closes with clean EOF (0 bytes) while client stays open.
+	go func() {
+		_ = serverPeer.Close()
+		time.Sleep(20 * time.Millisecond)
+		_ = clientPeer.Close()
+	}()
+
+	var results []bool
+	var mu sync.Mutex
+	relayWithOptionalHRR(
+		clientLocal, serverLocal,
+		false, // non-fragmented mode
+		Options{Quiet: true},
+		nil,
+		func(ok bool) {
+			mu.Lock()
+			results = append(results, ok)
+			mu.Unlock()
+		},
+		nil, nil,
+		func() {}, func() {},
+	)
+	if len(results) != 1 || results[0] != false {
+		t.Fatalf("expected single false handshake result on early empty EOF, got %v", results)
+	}
+}
+
+func TestRelayZeroBytesDoesNotRecordSuccess(t *testing.T) {
+	clientLocal, clientPeer := net.Pipe()
+	serverLocal, serverPeer := net.Pipe()
+	defer clientLocal.Close()
+	defer clientPeer.Close()
+	defer serverLocal.Close()
+	defer serverPeer.Close()
+
+	// Client closes immediately with 0 bytes before server sends anything.
+	go func() {
+		_ = clientPeer.Close()
+		time.Sleep(20 * time.Millisecond)
+		_ = serverPeer.Close()
+	}()
+
+	var results []bool
+	var mu sync.Mutex
+	relayWithOptionalHRR(
+		clientLocal, serverLocal,
+		false,
+		Options{Quiet: true},
+		nil,
+		func(ok bool) {
+			mu.Lock()
+			results = append(results, ok)
+			mu.Unlock()
+		},
+		nil, nil,
+	)
+	for _, r := range results {
+		if r {
+			t.Fatalf("zero-byte connection must not record handshake success, got %v", results)
+		}
+	}
+}
+
+func TestTryPromoteStandbyCancelledDoesNotStampSweep(t *testing.T) {
+	sel := newIPSelector([]string{"104.1.1.1", "104.1.1.2"}, true, true, nil, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	called := 0
+	switched, ran := sel.tryPromoteStandby(ctx, switchRequest{
+		curIP:       "104.1.1.1",
+		hardFail:    true,
+		bypassDwell: true,
+		maxLatency:  2 * time.Second,
+	}, func(_ context.Context, _ string) (time.Duration, error) {
+		called++
+		return 10 * time.Millisecond, nil
+	})
+	if switched || ran || called != 0 {
+		t.Fatalf("cancelled ctx should not run sweep: switched=%v ran=%v called=%d", switched, ran, called)
+	}
+	// A subsequent live call must not be throttled by the cancelled attempt.
+	switched, ran = sel.tryPromoteStandby(context.Background(), switchRequest{
+		curIP:       "104.1.1.1",
+		hardFail:    true,
+		bypassDwell: true,
+		maxLatency:  2 * time.Second,
+	}, func(_ context.Context, _ string) (time.Duration, error) {
+		called++
+		return 10 * time.Millisecond, nil
+	})
+	if !switched || !ran || called != 1 {
+		t.Fatalf("expected unthrottled sweep after cancelled attempt: switched=%v ran=%v called=%d", switched, ran, called)
+	}
 }

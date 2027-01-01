@@ -32,7 +32,7 @@ func dialOutgoing(
 		KeepAlive: 11 * time.Second,
 		Control: func(netw, addr string, c syscall.RawConn) error {
 			var bindErr error
-			c.Control(func(fd uintptr) {
+			ctrlErr := c.Control(func(fd uintptr) {
 				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
 				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_KEEPALIVE, 1)
 				_ = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_NODELAY, 1)
@@ -61,6 +61,9 @@ func dialOutgoing(
 					bindErr = fmt.Errorf("getsockname: unexpected address type %T", localSA)
 				}
 			})
+			if ctrlErr != nil {
+				return ctrlErr
+			}
 			if bindErr != nil {
 				return bindErr
 			}

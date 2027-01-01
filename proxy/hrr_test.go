@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -239,10 +240,18 @@ func TestRelayWithOptionalHRR_ClientAlertAfterHRR(t *testing.T) {
 	}
 	logger := log.New(io.Discard, "", 0)
 
+	var handshakeCalled, liveStarted, liveSucceeded atomic.Bool
 	relayDone := make(chan struct{})
 	go func() {
 		defer close(relayDone)
-		relayWithOptionalHRR(proxyIn, proxyOut, true, opts, logger, nil, nil, nil)
+		relayWithOptionalHRR(
+			proxyIn, proxyOut, true, opts, logger,
+			func(_ bool) { handshakeCalled.Store(true) },
+			func() { liveSucceeded.Store(true) },
+			nil,
+			func() { liveStarted.Store(true) },
+			func() {},
+		)
 	}()
 
 	serverGot := make(chan []byte, 1)
@@ -275,6 +284,10 @@ func TestRelayWithOptionalHRR_ClientAlertAfterHRR(t *testing.T) {
 	case <-relayDone:
 	case <-time.After(3 * time.Second):
 		t.Fatal("relayWithOptionalHRR did not finish on client alert")
+	}
+	if handshakeCalled.Load() || liveStarted.Load() || liveSucceeded.Load() {
+		t.Fatalf("client Alert after HRR must not mark IP healthy: handshake=%v liveStart=%v liveSuccess=%v",
+			handshakeCalled.Load(), liveStarted.Load(), liveSucceeded.Load())
 	}
 }
 

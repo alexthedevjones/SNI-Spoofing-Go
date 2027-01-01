@@ -68,11 +68,12 @@ type ipSelector struct {
 }
 
 type switchRequest struct {
-	curIP       string
-	hardFail    bool
-	bypassDwell bool
-	curLat      time.Duration
-	maxLatency  time.Duration
+	curIP          string
+	hardFail       bool
+	bypassDwell    bool
+	activeCleanEOF bool
+	curLat         time.Duration
+	maxLatency     time.Duration
 }
 
 func newIPSelector(ips []string, passiveFailover, activeProbing bool, logger *log.Logger, quiet bool) *ipSelector {
@@ -197,7 +198,8 @@ func (s *ipSelector) RecordLiveSuccess(ip string) {
 }
 
 // AddActiveLiveConn increments the count of currently open verified live user
-// connections on ip and refreshes lastLiveSuccess.
+// connections on ip without clearing liveDegraded or stamping lastLiveSuccess
+// (which happens on clean completion via RecordLiveSuccess).
 func (s *ipSelector) AddActiveLiveConn(ip string) {
 	if !s.passiveFailover {
 		return
@@ -209,8 +211,6 @@ func (s *ipSelector) AddActiveLiveConn(ip string) {
 		return
 	}
 	s.activeLiveConns[idx]++
-	s.lastLiveSuccess[idx] = s.now()
-	s.liveDegraded[idx] = false
 }
 
 // RemoveActiveLiveConn decrements the count of currently open verified live
@@ -240,7 +240,7 @@ func (s *ipSelector) hasHealthyLiveTraffic(ip string, interval time.Duration) bo
 	if !ok {
 		return false
 	}
-	if s.liveDegraded[idx] || s.failCounts[idx] > 1 {
+	if s.liveDegraded[idx] || s.failCounts[idx] > 1 || s.cooldownUntil[idx].After(s.now()) {
 		return false
 	}
 	if s.activeLiveConns[idx] > 0 {
@@ -251,6 +251,16 @@ func (s *ipSelector) hasHealthyLiveTraffic(ip string, interval time.Duration) bo
 	}
 	window := liveTrafficWindowMult * interval
 	return !s.lastLiveSuccess[idx].IsZero() && s.now().Sub(s.lastLiveSuccess[idx]) <= window
+}
+
+func (s *ipSelector) isLiveDegraded(ip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx, ok := s.idxByIP[ip]
+	if !ok {
+		return false
+	}
+	return s.liveDegraded[idx]
 }
 
 // probeFailureThreshold returns 3 when real user traffic is healthy on ip,
@@ -418,7 +428,27 @@ func isDeterministicProbeErr(err error) bool {
 		return true
 	}
 	var certInvalid x509.CertificateInvalidError
-	return errors.As(err, &certInvalid)
+	if errors.As(err, &certInvalid) {
+		return true
+	}
+	var sysRoots x509.SystemRootsError
+	if errors.As(err, &sysRoots) {
+		return true
+	}
+	var constraintErr x509.ConstraintViolationError
+	if errors.As(err, &constraintErr) {
+		return true
+	}
+	var critExt x509.UnhandledCriticalExtension
+	if errors.As(err, &critExt) {
+		return true
+	}
+	var recHdr tls.RecordHeaderError
+	if errors.As(err, &recHdr) {
+		return true
+	}
+	var uRecHdr utls.RecordHeaderError
+	return errors.As(err, &uRecHdr)
 }
 
 func (s *ipSelector) probeWithRetry(ctx context.Context, ip string, probe probeFunc, preemptOnTrigger bool, interval ...time.Duration) (time.Duration, error, bool) {
@@ -536,6 +566,7 @@ func (s *ipSelector) runAutoSwitchLoop(ctx context.Context, interval, maxLatency
 			var count, threshold int
 			if err != nil {
 				if errors.Is(err, errCleanPostTLSEOF) && s.hasHealthyLiveTraffic(cur, interval) {
+					badErrProbes = 0
 					badSlowProbes = 0
 					if !s.quiet && s.logger != nil {
 						s.logger.Printf("ip-probe: active %s %v (live traffic healthy; keeping active IP)", cur, err)
@@ -562,11 +593,12 @@ func (s *ipSelector) runAutoSwitchLoop(ctx context.Context, interval, maxLatency
 			}
 			if count >= threshold {
 				if s.tryPromoteStandby(ctx, switchRequest{
-					curIP:       cur,
-					hardFail:    err != nil,
-					bypassDwell: false,
-					curLat:      lat,
-					maxLatency:  maxLatency,
+					curIP:          cur,
+					hardFail:       err != nil,
+					bypassDwell:    err != nil && s.isLiveDegraded(cur),
+					activeCleanEOF: errors.Is(err, errCleanPostTLSEOF),
+					curLat:         lat,
+					maxLatency:     maxLatency,
 				}, probe) {
 					badErrProbes = 0
 					badSlowProbes = 0
@@ -584,12 +616,24 @@ func (s *ipSelector) tryPromoteStandby(ctx context.Context, req switchRequest, p
 	if !s.canRunSweep() {
 		return false
 	}
+	var tlsFallbackCand string
+	var tlsFallbackLat time.Duration
 	for _, cand := range s.StandbyCandidates(req.curIP) {
 		if ctx.Err() != nil {
 			return false
 		}
 		lat, err := probe(ctx, cand)
 		if err != nil {
+			if errors.Is(err, errCleanPostTLSEOF) {
+				if req.hardFail && tlsFallbackCand == "" {
+					tlsFallbackCand = cand
+					tlsFallbackLat = lat
+				}
+				if !s.quiet && s.logger != nil {
+					s.logger.Printf("ip-probe: standby %s %v (TLS verified; skipping penalty)", cand, err)
+				}
+				continue
+			}
 			s.Penalize(cand)
 			if !s.quiet && s.logger != nil {
 				s.logger.Printf("ip-probe: standby %s failed spoof check: %v", cand, err)
@@ -606,6 +650,13 @@ func (s *ipSelector) tryPromoteStandby(ctx context.Context, req switchRequest, p
 			reason = fmt.Sprintf("active failed; standby spoof-verified %v", lat.Round(time.Millisecond))
 		}
 		return s.Promote(req.curIP, cand, req.hardFail, reason)
+	}
+	if req.hardFail && !req.activeCleanEOF && tlsFallbackCand != "" {
+		reason := "active failed; standby TLS-verified (clean EOF on HTTP)"
+		if tlsFallbackLat > 0 {
+			reason = fmt.Sprintf("active failed; standby TLS-verified %v (clean EOF on HTTP)", tlsFallbackLat.Round(time.Millisecond))
+		}
+		return s.Promote(req.curIP, tlsFallbackCand, true, reason)
 	}
 	return false
 }
@@ -689,14 +740,16 @@ func probeTargetIP(
 		<-done
 	}
 	if err := tlsConn.HandshakeContext(probeCtx); err != nil {
+		ctxErr := probeCtx.Err()
 		teardown()
-		return 0, fmt.Errorf("tls handshake: %w", err)
+		return 0, formatProbeErr("tls handshake", err, ctxErr, &upstreamErr, false)
 	}
 
 	req := fmt.Sprintf("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: */*\r\nConnection: close\r\n\r\n", probeSNI, probeUserAgent)
 	if _, err := tlsConn.Write([]byte(req)); err != nil {
+		ctxErr := probeCtx.Err()
 		teardown()
-		return 0, fmt.Errorf("http write: %w", err)
+		return 0, formatProbeErr("http write", err, ctxErr, &upstreamErr, false)
 	}
 
 	line, err := bufio.NewReader(tlsConn).ReadString('\n')
@@ -705,19 +758,35 @@ func probeTargetIP(
 	teardown()
 
 	if err != nil {
-		if ctxErr != nil {
-			return 0, fmt.Errorf("http read: %w", ctxErr)
+		ferr := formatProbeErr("http read", err, ctxErr, &upstreamErr, true)
+		if errors.Is(ferr, errCleanPostTLSEOF) {
+			return elapsed, ferr
 		}
-		if errors.Is(err, io.EOF) {
-			if uerr := upstreamErr.Load(); uerr != nil && *uerr != nil {
-				return 0, fmt.Errorf("http read: %w (upstream: %v)", err, *uerr)
-			}
-			return 0, fmt.Errorf("http read: %w (%w)", err, errCleanPostTLSEOF)
-		}
-		return 0, fmt.Errorf("http read: %w", err)
+		return 0, ferr
 	}
 	if !strings.HasPrefix(line, "HTTP/") {
 		return 0, fmt.Errorf("unexpected response %q", strings.TrimSpace(line))
 	}
 	return elapsed, nil
+}
+
+func formatProbeErr(stage string, err, ctxErr error, upstreamErr *atomic.Pointer[error], allowCleanEOF bool) error {
+	if ctxErr != nil {
+		return fmt.Errorf("%s: %w", stage, ctxErr)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return fmt.Errorf("%s: %w", stage, context.DeadlineExceeded)
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		if upstreamErr != nil {
+			if uerr := upstreamErr.Load(); uerr != nil && *uerr != nil {
+				return fmt.Errorf("%s: %w (upstream: %w)", stage, err, *uerr)
+			}
+		}
+		if allowCleanEOF && errors.Is(err, io.EOF) {
+			return fmt.Errorf("%s: %w (%w)", stage, err, errCleanPostTLSEOF)
+		}
+	}
+	return fmt.Errorf("%s: %w", stage, err)
 }

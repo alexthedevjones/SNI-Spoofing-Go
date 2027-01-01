@@ -392,13 +392,19 @@ func TestIPSelector_ConcurrentAccess(t *testing.T) {
 				ip := sel.Current()
 				_ = sel.OrderedCandidates()
 				_ = sel.probeFailureThreshold(ip, 60*time.Second)
-				switch (i + id) % 3 {
+				_ = sel.hasHealthyLiveTraffic(ip, 60*time.Second)
+				switch (i + id) % 5 {
 				case 0:
 					sel.RecordFailure(ip)
 				case 1:
 					sel.RecordSuccess(ip)
-				default:
+				case 2:
 					sel.RecordLiveSuccess(ip)
+				case 3:
+					sel.AddActiveLiveConn(ip)
+					sel.RemoveActiveLiveConn(ip)
+				default:
+					sel.Promote(ip, "104.1.1.2", false, "race-test")
 				}
 			}
 		}(g)
@@ -600,4 +606,373 @@ func TestIPSelector_LiveDegradedPersistsAfterPassiveTrigger(t *testing.T) {
 	if !sel.hasHealthyLiveTraffic("104.1.1.1", interval) {
 		t.Fatal("expected RecordLiveSuccess to clear liveDegraded")
 	}
+}
+
+func TestIPSelector_StandbyCleanPostTLSEOFNotPenalizedAndFallback(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	sel := newIPSelector([]string{"104.1.1.1", "104.1.1.2", "104.1.1.3"}, true, true, log.New(io.Discard, "", 0), true)
+	sel.now = func() time.Time { return now }
+
+	// 104.1.1.2 returns errCleanPostTLSEOF; 104.1.1.3 returns full HTTP pass.
+	// Should prefer 104.1.1.3 AND not penalize 104.1.1.2.
+	ok := sel.tryPromoteStandby(context.Background(), switchRequest{
+		curIP:       "104.1.1.1",
+		hardFail:    true,
+		bypassDwell: true,
+		maxLatency:  2 * time.Second,
+	}, func(_ context.Context, ip string) (time.Duration, error) {
+		if ip == "104.1.1.2" {
+			return 80 * time.Millisecond, fmt.Errorf("http read: %w (%w)", io.EOF, errCleanPostTLSEOF)
+		}
+		return 100 * time.Millisecond, nil
+	})
+	if !ok || sel.Current() != "104.1.1.3" {
+		t.Fatalf("expected promotion to 104.1.1.3, ok=%v active=%s", ok, sel.Current())
+	}
+	// 104.1.1.2 must remain unpenalized ahead of penalized 104.1.1.1.
+	cands := sel.StandbyCandidates("104.1.1.3")
+	if len(cands) != 2 || cands[0] != "104.1.1.2" || cands[1] != "104.1.1.1" {
+		t.Fatalf("104.1.1.2 should not be penalized on errCleanPostTLSEOF, got standbys %v", cands)
+	}
+
+	// If ALL standbys return errCleanPostTLSEOF on hardFail, promote the first TLS-verified fallback.
+	now = now.Add(minStandbySweepInterval + time.Second)
+	ok = sel.tryPromoteStandby(context.Background(), switchRequest{
+		curIP:       "104.1.1.3",
+		hardFail:    true,
+		bypassDwell: true,
+		maxLatency:  2 * time.Second,
+	}, func(_ context.Context, _ string) (time.Duration, error) {
+		return 60 * time.Millisecond, fmt.Errorf("http read: %w (%w)", io.EOF, errCleanPostTLSEOF)
+	})
+	if !ok || sel.Current() != "104.1.1.2" {
+		t.Fatalf("expected TLS-verified fallback to 104.1.1.2, ok=%v active=%s", ok, sel.Current())
+	}
+
+	// When the active IP itself failed ONLY with errCleanPostTLSEOF, do NOT ping-pong to another errCleanPostTLSEOF standby.
+	now = now.Add(minStandbySweepInterval + time.Second)
+	ok = sel.tryPromoteStandby(context.Background(), switchRequest{
+		curIP:          "104.1.1.2",
+		hardFail:       true,
+		bypassDwell:    true,
+		activeCleanEOF: true,
+		maxLatency:     2 * time.Second,
+	}, func(_ context.Context, _ string) (time.Duration, error) {
+		return 60 * time.Millisecond, fmt.Errorf("http read: %w (%w)", io.EOF, errCleanPostTLSEOF)
+	})
+	if ok || sel.Current() != "104.1.1.2" {
+		t.Fatalf("should not ping-pong between two errCleanPostTLSEOF IPs: ok=%v active=%s", ok, sel.Current())
+	}
+}
+
+func TestIPSelector_HealthyCleanPostTLSEOFSkipsRetryAndResetsBadErrProbes(t *testing.T) {
+	sel := newIPSelector([]string{"104.1.1.1", "104.1.1.2"}, true, true, log.New(io.Discard, "", 0), true)
+	sel.probeRetryDelay = 5 * time.Millisecond
+	sel.AddActiveLiveConn("104.1.1.1")
+
+	var attempts atomic.Int32
+	_, err, _ := sel.probeWithRetry(context.Background(), "104.1.1.1", func(_ context.Context, _ string) (time.Duration, error) {
+		attempts.Add(1)
+		return 0, fmt.Errorf("http read: %w (%w)", io.EOF, errCleanPostTLSEOF)
+	}, true, 60*time.Second)
+	if !errors.Is(err, errCleanPostTLSEOF) || attempts.Load() != 1 {
+		t.Fatalf("expected 1 attempt without retry on healthy errCleanPostTLSEOF, got attempts=%d err=%v", attempts.Load(), err)
+	}
+
+	// Penalized IP with lingering activeLiveConns must NOT report healthy live traffic.
+	sel.Penalize("104.1.1.1")
+	if sel.hasHealthyLiveTraffic("104.1.1.1", 60*time.Second) {
+		t.Fatal("penalized IP in cooldown should not report healthy live traffic")
+	}
+}
+
+func TestFormatProbeErr_PrecedenceAndWrapping(t *testing.T) {
+	var upstream atomic.Pointer[error]
+	rst := errors.New("connection reset by peer")
+	upstream.Store(&rst)
+
+	// ctxErr takes precedence over io.EOF and upstreamErr.
+	got := formatProbeErr("http read", io.EOF, context.DeadlineExceeded, &upstream, true)
+	if !errors.Is(got, context.DeadlineExceeded) || errors.Is(got, errCleanPostTLSEOF) {
+		t.Fatalf("ctxErr precedence failed: %v", got)
+	}
+
+	// upstreamErr is wrapped with %w on tls handshake / http read EOF and suppresses errCleanPostTLSEOF.
+	got = formatProbeErr("tls handshake", io.EOF, nil, &upstream, false)
+	if !errors.Is(got, rst) || errors.Is(got, errCleanPostTLSEOF) {
+		t.Fatalf("upstreamErr wrap failed on tls handshake: %v", got)
+	}
+	got = formatProbeErr("http read", io.EOF, nil, &upstream, true)
+	if !errors.Is(got, rst) || errors.Is(got, errCleanPostTLSEOF) {
+		t.Fatalf("upstreamErr wrap failed on http read: %v", got)
+	}
+
+	// Clean io.EOF with no upstreamErr emits errCleanPostTLSEOF only when allowCleanEOF=true.
+	var noUp atomic.Pointer[error]
+	got = formatProbeErr("http read", io.EOF, nil, &noUp, true)
+	if !errors.Is(got, errCleanPostTLSEOF) {
+		t.Fatalf("expected errCleanPostTLSEOF, got %v", got)
+	}
+	got = formatProbeErr("tls handshake", io.EOF, nil, &noUp, false)
+	if errors.Is(got, errCleanPostTLSEOF) {
+		t.Fatalf("tls handshake EOF should not emit errCleanPostTLSEOF, got %v", got)
+	}
+}
+
+func TestIsDeterministicProbeErr_ExtraX509AndRecordHeader(t *testing.T) {
+	cases := []error{
+		x509.UnknownAuthorityError{},
+		x509.HostnameError{Host: "example.com"},
+		x509.CertificateInvalidError{Reason: x509.Expired},
+		x509.SystemRootsError{},
+		tls.RecordHeaderError{Msg: "not tls"},
+		utls.RecordHeaderError{Msg: "not tls"},
+	}
+	for _, tc := range cases {
+		if !isDeterministicProbeErr(fmt.Errorf("tls handshake: %w", tc)) {
+			t.Fatalf("expected %T to be deterministic", tc)
+		}
+	}
+}
+
+func TestRelayWithOptionalHRR_NonFragmentedTracksActiveLiveConnAndCleanEnd(t *testing.T) {
+	clientSide, proxyIn := net.Pipe()
+	proxyOut, serverSide := net.Pipe()
+	defer clientSide.Close()
+	defer proxyIn.Close()
+	defer proxyOut.Close()
+	defer serverSide.Close()
+
+	// Minimal 43-byte ServerHello record header (content type 22, handshake type 2).
+	sh := make([]byte, 48)
+	sh[0] = 22
+	sh[1] = 0x03
+	sh[2] = 0x03
+	sh[3] = 0x00
+	sh[4] = 43
+	sh[5] = 2
+
+	started := make(chan struct{}, 1)
+	var ended, liveSuccess atomic.Bool
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		relayWithOptionalHRR(
+			proxyIn, proxyOut, false, Options{Quiet: true}, nil,
+			nil,
+			func() { liveSuccess.Store(true) },
+			nil,
+			func() {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+			},
+			func() { ended.Store(true) },
+		)
+	}()
+
+	go func() {
+		_, _ = serverSide.Write(sh)
+	}()
+
+	got := make([]byte, len(sh))
+	if _, err := io.ReadFull(clientSide, got); err != nil {
+		t.Fatalf("client read ServerHello: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("expected onLiveStart to fire while connection is still open in non-fragmented mode")
+	}
+
+	_ = serverSide.Close()
+	_ = clientSide.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("relayWithOptionalHRR did not finish")
+	}
+	if !ended.Load() {
+		t.Fatal("expected onLiveEnd to fire on close")
+	}
+	if !liveSuccess.Load() {
+		t.Fatal("expected onLiveSuccess to fire on clean server EOF")
+	}
+}
+
+func TestIPSelector_HealthyCleanEOFResetsBadErrProbesInLoop(t *testing.T) {
+	sel := newIPSelector([]string{"104.1.1.1", "104.1.1.2"}, true, true, log.New(io.Discard, "", 0), true)
+	sel.probeRetryDelay = 0
+	sel.AddActiveLiveConn("104.1.1.1")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var step atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sel.runAutoSwitchLoop(ctx, 10*time.Millisecond, 2*time.Second, func(_ context.Context, ip string) (time.Duration, error) {
+			if ip != "104.1.1.1" {
+				return 20 * time.Millisecond, nil
+			}
+			switch step.Add(1) {
+			case 1:
+				// 1st tick: real error (badErrProbes=1)
+				return 0, errors.New("dial error")
+			case 2:
+				// 2nd tick: healthy errCleanPostTLSEOF must reset badErrProbes back to 0
+				return 50 * time.Millisecond, fmt.Errorf("http read: %w (%w)", io.EOF, errCleanPostTLSEOF)
+			case 3:
+				// Drop live conn so IP becomes idle (threshold=2), then hit 1 real error.
+				// Because tick 2 reset badErrProbes to 0, this single error must NOT trigger a switch.
+				sel.RemoveActiveLiveConn("104.1.1.1")
+				return 0, errors.New("dial error")
+			default:
+				cancel()
+				return 20 * time.Millisecond, nil
+			}
+		})
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("runAutoSwitchLoop did not stop")
+	}
+	if got := sel.Current(); got != "104.1.1.1" {
+		t.Fatalf("expected badErrProbes reset on healthy errCleanPostTLSEOF, switched to %s", got)
+	}
+}
+
+func TestIPSelector_PeriodicHardFailBypassesDwellWhenLiveDegraded(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	sel := newIPSelector([]string{"104.1.1.1", "104.1.1.2"}, true, true, log.New(io.Discard, "", 0), true)
+	sel.now = func() time.Time { return now }
+	sel.probeRetryDelay = 0
+	// Simulate a recent switch so dwell cooldown (2m) is active.
+	sel.lastSwitch = now
+
+	// Mark active IP liveDegraded via 3 live failures and drain triggerCh.
+	for i := 0; i < passiveFailureThreshold; i++ {
+		sel.RecordFailure("104.1.1.1")
+	}
+	select {
+	case <-sel.triggerCh:
+	default:
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sel.runAutoSwitchLoop(ctx, 10*time.Millisecond, 2*time.Second, func(_ context.Context, ip string) (time.Duration, error) {
+			if ip == "104.1.1.1" {
+				return 0, errors.New("upstream reset")
+			}
+			cancel()
+			return 25 * time.Millisecond, nil
+		})
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("runAutoSwitchLoop did not promote standby while liveDegraded")
+	}
+	if got := sel.Current(); got != "104.1.1.2" {
+		t.Fatalf("active IP = %s, want 104.1.1.2", got)
+	}
+}
+
+func TestPeekServerHelloPrefix_RespectsPeerDoneDeadline(t *testing.T) {
+	proxyOut, serverSide := net.Pipe()
+	defer proxyOut.Close()
+	defer serverSide.Close()
+
+	var peerDone atomic.Bool
+	peerDone.Store(true)
+
+	// Send 1 non-TLS byte so peekServerHelloPrefix returns immediately and runs its defer.
+	go func() { _, _ = serverSide.Write([]byte{0x16}) }()
+	_ = serverSide.SetWriteDeadline(time.Now().Add(time.Second))
+
+	// With peerDone=true, peekServerHelloPrefix must keep a finite read deadline (not time.Time{}).
+	_, _ = peekServerHelloPrefix(proxyOut, 50*time.Millisecond, &peerDone)
+
+	// Subsequent read on proxyOut must hit the halfCloseDrainTimeout rather than blocking forever.
+	start := time.Now()
+	buf := make([]byte, 1)
+	_, err := proxyOut.Read(buf)
+	if err == nil {
+		t.Fatal("expected timeout error from preserved peerDone deadline")
+	}
+	if time.Since(start) > halfCloseDrainTimeout+time.Second {
+		t.Fatalf("read blocked past halfCloseDrainTimeout: %v", time.Since(start))
+	}
+}
+
+func TestRelayWithOptionalHRR_PostServerHelloResetAccumulatesFailures(t *testing.T) {
+	sel := newIPSelector([]string{"104.1.1.1", "104.1.1.2"}, true, false, log.New(io.Discard, "", 0), true)
+
+	sh := make([]byte, 43)
+	sh[0] = 22
+	sh[1] = 0x03
+	sh[2] = 0x03
+	sh[3] = 0x00
+	sh[4] = 38
+	sh[5] = 2
+
+	for attempt := 0; attempt < passiveFailureThreshold; attempt++ {
+		clientSide, proxyIn := net.Pipe()
+		proxyOut, serverSide := net.Pipe()
+
+		// Wrapper returns the 43-byte ServerHello on first read, then connection reset on second read.
+		var readStep atomic.Int32
+		rstConn := &seqReadConn{
+			Conn: proxyOut,
+			onRead: func(p []byte) (int, error) {
+				if readStep.Add(1) == 1 {
+					return copy(p, sh), nil
+				}
+				return 0, errors.New("connection reset by peer")
+			},
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			relayWithOptionalHRR(proxyIn, rstConn, true, Options{Quiet: true}, nil, func(ok bool) {
+				if ok {
+					sel.RecordSuccess("104.1.1.1")
+				} else {
+					sel.RecordFailure("104.1.1.1")
+				}
+			}, nil, nil)
+		}()
+
+		buf := make([]byte, len(sh))
+		_, _ = io.ReadFull(clientSide, buf)
+		<-done
+		_ = clientSide.Close()
+		_ = proxyIn.Close()
+		_ = proxyOut.Close()
+		_ = serverSide.Close()
+	}
+
+	if got := sel.Current(); got != "104.1.1.2" {
+		t.Fatalf("3 consecutive post-ServerHello resets should fail over to 104.1.1.2, still %s", got)
+	}
+}
+
+type seqReadConn struct {
+	net.Conn
+	onRead func([]byte) (int, error)
+}
+
+func (c *seqReadConn) Read(p []byte) (int, error) {
+	return c.onRead(p)
 }

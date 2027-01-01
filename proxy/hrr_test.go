@@ -59,7 +59,7 @@ func TestRelayWithOptionalHRR_SplitsSecondClientHelloAfterCCS(t *testing.T) {
 	relayDone := make(chan struct{})
 	go func() {
 		defer close(relayDone)
-		relayWithOptionalHRR(proxyIn, proxyOut, true, opts, logger, nil)
+		relayWithOptionalHRR(proxyIn, proxyOut, true, opts, logger, nil, nil, nil)
 	}()
 
 	// Server goroutine: sends HRR, reads CCS + split ClientHello #2 records + appClient, sends appServer.
@@ -181,7 +181,7 @@ func TestRelayWithOptionalHRR_NormalServerHelloPassesThrough(t *testing.T) {
 	relayDone := make(chan struct{})
 	go func() {
 		defer close(relayDone)
-		relayWithOptionalHRR(proxyIn, proxyOut, true, opts, logger, nil)
+		relayWithOptionalHRR(proxyIn, proxyOut, true, opts, logger, nil, nil, nil)
 	}()
 
 	clientMsg := []byte("finished-and-app-data")
@@ -242,7 +242,7 @@ func TestRelayWithOptionalHRR_ClientAlertAfterHRR(t *testing.T) {
 	relayDone := make(chan struct{})
 	go func() {
 		defer close(relayDone)
-		relayWithOptionalHRR(proxyIn, proxyOut, true, opts, logger, nil)
+		relayWithOptionalHRR(proxyIn, proxyOut, true, opts, logger, nil, nil, nil)
 	}()
 
 	serverGot := make(chan []byte, 1)
@@ -302,7 +302,7 @@ func TestRelayWithOptionalHRR_EarlyServerEOFAfterHRRDoesNotHang(t *testing.T) {
 		relayWithOptionalHRR(proxyIn, proxyOut, true, opts, logger, func(ok bool) {
 			gotResult = true
 			resultVal = ok
-		})
+		}, nil, nil)
 	}()
 
 	// Server sends HRR then immediately closes before client sends CH2.
@@ -315,11 +315,11 @@ func TestRelayWithOptionalHRR_EarlyServerEOFAfterHRRDoesNotHang(t *testing.T) {
 	if _, err := io.ReadFull(clientSide, gotHRR); err != nil {
 		t.Fatalf("client read HRR: %v", err)
 	}
-	// Client stalls without closing; halfCloseDrainTimeout (2s) must unblock relay cleanly.
+	// Client stalls without closing; non-halfCloser net.Pipe() must unblock immediately.
 	select {
 	case <-relayDone:
-	case <-time.After(4 * time.Second):
-		t.Fatal("relayWithOptionalHRR leaked/hung after early server EOF during HRR")
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("relayWithOptionalHRR stalled or hung after early server EOF during HRR")
 	}
 	if !gotResult || resultVal {
 		t.Fatalf("expected onHandshakeResult(false), got called=%v ok=%v", gotResult, resultVal)
@@ -341,7 +341,7 @@ func TestRelayWithOptionalHRR_EmptyEOFFailsHandshake(t *testing.T) {
 	relayWithOptionalHRR(clientB, serverA, true, Options{Quiet: true}, nil, func(ok bool) {
 		gotResult = true
 		resultVal = ok
-	})
+	}, nil, nil)
 	if !gotResult || resultVal {
 		t.Fatalf("gotResult=%v resultVal=%v, want gotResult=true resultVal=false", gotResult, resultVal)
 	}
@@ -369,7 +369,7 @@ func TestRelayWithOptionalHRR_TLSAlertDoesNotRecordSuccess(t *testing.T) {
 	var called bool
 	relayWithOptionalHRR(clientB, serverA, true, Options{Quiet: true}, nil, func(ok bool) {
 		called = true
-	})
+	}, nil, nil)
 	if called {
 		t.Fatal("TLS Alert should not invoke onHandshakeResult(true)")
 	}

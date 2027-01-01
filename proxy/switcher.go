@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"sni-spoofing-go/config"
@@ -23,7 +25,9 @@ const (
 	defaultSwitchMaxLatency    = 2 * time.Second
 	switchHysteresisCooldown   = 2 * time.Minute
 	probeTimeout               = 5 * time.Second
+	probeRetryDelay            = time.Second
 	minStandbySweepInterval    = 30 * time.Second
+	probeUserAgent             = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
 )
 
 var ipBackoffSchedule = []time.Duration{
@@ -42,12 +46,22 @@ type ipSelector struct {
 	failCounts      []int
 	backoffSteps    []int
 	cooldownUntil   []time.Time
+	lastLiveSuccess []time.Time
 	lastSwitch      time.Time
 	lastSweep       time.Time
 	triggerCh       chan struct{}
 	logger          *log.Logger
 	quiet           bool
 	now             func() time.Time
+	probeRetryDelay time.Duration
+}
+
+type switchRequest struct {
+	curIP       string
+	hardFail    bool
+	bypassDwell bool
+	curLat      time.Duration
+	maxLatency  time.Duration
 }
 
 func newIPSelector(ips []string, passiveFailover, activeProbing bool, logger *log.Logger, quiet bool) *ipSelector {
@@ -64,10 +78,12 @@ func newIPSelector(ips []string, passiveFailover, activeProbing bool, logger *lo
 		failCounts:      make([]int, len(copied)),
 		backoffSteps:    make([]int, len(copied)),
 		cooldownUntil:   make([]time.Time, len(copied)),
+		lastLiveSuccess: make([]time.Time, len(copied)),
 		triggerCh:       make(chan struct{}, 1),
 		logger:          logger,
 		quiet:           quiet,
 		now:             time.Now,
+		probeRetryDelay: probeRetryDelay,
 	}
 }
 
@@ -151,6 +167,36 @@ func (s *ipSelector) RecordSuccess(ip string) {
 	s.cooldownUntil[idx] = time.Time{}
 }
 
+// RecordLiveSuccess records verified server-to-client traffic on a real user
+// connection (never called from synthetic probes).
+func (s *ipSelector) RecordLiveSuccess(ip string) {
+	if !s.passiveFailover {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx, ok := s.idxByIP[ip]
+	if !ok {
+		return
+	}
+	s.lastLiveSuccess[idx] = s.now()
+}
+
+// probeFailureThreshold returns 3 when real user traffic succeeded on ip within
+// interval and no live failures are pending, otherwise 2.
+func (s *ipSelector) probeFailureThreshold(ip string, interval time.Duration) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx, ok := s.idxByIP[ip]
+	if !ok {
+		return 2
+	}
+	if s.failCounts[idx] == 0 && !s.lastLiveSuccess[idx].IsZero() && s.now().Sub(s.lastLiveSuccess[idx]) <= interval {
+		return 3
+	}
+	return 2
+}
+
 func (s *ipSelector) RecordFailure(ip string) {
 	s.mu.Lock()
 	if !s.passiveFailover {
@@ -223,6 +269,7 @@ func (s *ipSelector) penalizeLocked(idx int) {
 		s.backoffSteps[idx]++
 	}
 	s.failCounts[idx] = 0
+	s.lastLiveSuccess[idx] = time.Time{}
 }
 
 func (s *ipSelector) canLatencySwitch() bool {
@@ -276,6 +323,55 @@ func (s *ipSelector) Promote(expectedOld, newIP string, penalizeOld bool, reason
 
 type probeFunc func(ctx context.Context, targetIP string) (time.Duration, error)
 
+func isDeterministicProbeErr(err error) bool {
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return true
+	}
+	var alertErr tls.AlertError
+	return errors.As(err, &alertErr)
+}
+
+func (s *ipSelector) probeWithRetry(ctx context.Context, ip string, probe probeFunc, preemptOnTrigger bool) (time.Duration, error, bool) {
+	lat, err := probe(ctx, ip)
+	if err == nil || ctx.Err() != nil || isDeterministicProbeErr(err) {
+		return lat, err, false
+	}
+	delay := s.probeRetryDelay
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		if preemptOnTrigger {
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return 0, ctx.Err(), false
+			case <-s.triggerCh:
+				timer.Stop()
+				return 0, err, true
+			case <-timer.C:
+			}
+		} else {
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return 0, ctx.Err(), false
+			case <-timer.C:
+			}
+		}
+	} else if preemptOnTrigger {
+		select {
+		case <-s.triggerCh:
+			return 0, err, true
+		default:
+		}
+	}
+	if ctx.Err() != nil {
+		return 0, ctx.Err(), false
+	}
+	lat, err = probe(ctx, ip)
+	return lat, err, false
+}
+
 func (s *ipSelector) runAutoSwitchLoop(ctx context.Context, interval, maxLatency time.Duration, probe probeFunc) {
 	if interval <= 0 {
 		interval = defaultSwitchProbeInterval
@@ -287,51 +383,105 @@ func (s *ipSelector) runAutoSwitchLoop(ctx context.Context, interval, maxLatency
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	badProbes := 0
+	badErrProbes := 0
+	badSlowProbes := 0
+	lastActiveIP := s.Current()
+
+	handleLiveTrigger := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		cur := s.Current()
+		if cur != lastActiveIP {
+			badErrProbes = 0
+			badSlowProbes = 0
+			lastActiveIP = cur
+		}
+		if s.tryPromoteStandby(ctx, switchRequest{
+			curIP:       cur,
+			hardFail:    true,
+			bypassDwell: true,
+			maxLatency:  maxLatency,
+		}, probe) {
+			badErrProbes = 0
+			badSlowProbes = 0
+			lastActiveIP = s.Current()
+		} else if badErrProbes < 1 {
+			badErrProbes = 1
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.triggerCh:
-			cur := s.Current()
-			if s.tryPromoteStandby(ctx, cur, true, 0, maxLatency, probe) {
-				badProbes = 0
-			} else if badProbes < 1 {
-				badProbes = 1
-			}
+			handleLiveTrigger()
 		case <-ticker.C:
 			cur := s.Current()
-			lat, err := probe(ctx, cur)
-			if err == nil && lat <= maxLatency {
-				badProbes = 0
-				s.RecordSuccess(cur)
+			if cur != lastActiveIP {
+				badErrProbes = 0
+				badSlowProbes = 0
+				lastActiveIP = cur
+			}
+			lat, err, preempted := s.probeWithRetry(ctx, cur, probe, true)
+			if ctx.Err() != nil {
+				return
+			}
+			if preempted {
+				handleLiveTrigger()
 				continue
 			}
-			badProbes++
+			if err == nil && lat <= maxLatency {
+				badErrProbes = 0
+				badSlowProbes = 0
+				continue
+			}
+			var count, threshold int
+			if err != nil {
+				badErrProbes++
+				badSlowProbes = 0
+				count = badErrProbes
+				threshold = s.probeFailureThreshold(cur, interval)
+			} else {
+				badSlowProbes++
+				badErrProbes = 0
+				count = badSlowProbes
+				threshold = 2
+			}
+			displayCount := min(count, threshold)
 			if !s.quiet && s.logger != nil {
 				if err != nil {
-					s.logger.Printf("ip-probe: active %s failed (%d/2): %v", cur, badProbes, err)
+					s.logger.Printf("ip-probe: active %s failed (%d/%d): %v", cur, displayCount, threshold, err)
 				} else {
-					s.logger.Printf("ip-probe: active %s slow (%v > %v, %d/2)", cur, lat.Round(time.Millisecond), maxLatency, badProbes)
+					s.logger.Printf("ip-probe: active %s slow (%v > %v, %d/%d)", cur, lat.Round(time.Millisecond), maxLatency, displayCount, threshold)
 				}
 			}
-			if badProbes >= 2 {
-				if s.tryPromoteStandby(ctx, cur, err != nil, lat, maxLatency, probe) {
-					badProbes = 0
+			if count >= threshold {
+				if s.tryPromoteStandby(ctx, switchRequest{
+					curIP:       cur,
+					hardFail:    err != nil,
+					bypassDwell: false,
+					curLat:      lat,
+					maxLatency:  maxLatency,
+				}, probe) {
+					badErrProbes = 0
+					badSlowProbes = 0
+					lastActiveIP = s.Current()
 				}
 			}
 		}
 	}
 }
 
-func (s *ipSelector) tryPromoteStandby(ctx context.Context, cur string, hardFail bool, curLat, maxLatency time.Duration, probe probeFunc) bool {
-	if !hardFail && !s.canLatencySwitch() {
+func (s *ipSelector) tryPromoteStandby(ctx context.Context, req switchRequest, probe probeFunc) bool {
+	if !req.bypassDwell && !s.canLatencySwitch() {
 		return false
 	}
 	if !s.canRunSweep() {
 		return false
 	}
-	for _, cand := range s.StandbyCandidates(cur) {
+	for _, cand := range s.StandbyCandidates(req.curIP) {
 		if ctx.Err() != nil {
 			return false
 		}
@@ -343,16 +493,16 @@ func (s *ipSelector) tryPromoteStandby(ctx context.Context, cur string, hardFail
 			}
 			continue
 		}
-		if !hardFail {
-			if lat > maxLatency || (curLat > 0 && lat > curLat*4/5) {
+		if !req.hardFail {
+			if lat > req.maxLatency || (req.curLat > 0 && lat > req.curLat*4/5) {
 				continue
 			}
 		}
 		reason := fmt.Sprintf("spoof-verified probe %v", lat.Round(time.Millisecond))
-		if hardFail {
+		if req.hardFail {
 			reason = fmt.Sprintf("active failed; standby spoof-verified %v", lat.Round(time.Millisecond))
 		}
-		return s.Promote(cur, cand, hardFail, reason)
+		return s.Promote(req.curIP, cand, req.hardFail, reason)
 	}
 	return false
 }
@@ -378,10 +528,11 @@ func probeTargetIP(
 	probeOpts.Quiet = true
 	probeOpts.Logger = log.New(io.Discard, "", 0)
 
+	var upstreamErr atomic.Pointer[error]
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		handleConnectionToIP(probeCtx, serverConn, targetIP, cfg, interfaceIPv4, pool, fakeInjector, probeOpts)
+		handleConnectionToIP(probeCtx, serverConn, targetIP, cfg, interfaceIPv4, pool, fakeInjector, probeOpts, &upstreamErr)
 	}()
 
 	start := time.Now()
@@ -391,6 +542,8 @@ func probeTargetIP(
 
 	tlsCfg := testTLSConfig(probeSNI)
 	tlsCfg.MinVersion = tls.VersionTLS12
+	tlsCfg.NextProtos = []string{"http/1.1"}
+	tlsCfg.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256}
 	tlsConn := tls.Client(clientConn, tlsCfg)
 	teardown := func() {
 		cancel()
@@ -403,7 +556,7 @@ func probeTargetIP(
 		return 0, fmt.Errorf("tls handshake: %w", err)
 	}
 
-	req := fmt.Sprintf("GET /cdn-cgi/trace HTTP/1.1\r\nHost: %s\r\nUser-Agent: sni-spoofing-probe\r\nConnection: close\r\n\r\n", probeSNI)
+	req := fmt.Sprintf("GET /cdn-cgi/trace HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: */*\r\nConnection: close\r\n\r\n", probeSNI, probeUserAgent)
 	if _, err := tlsConn.Write([]byte(req)); err != nil {
 		teardown()
 		return 0, fmt.Errorf("http write: %w", err)
@@ -414,6 +567,11 @@ func probeTargetIP(
 	teardown()
 
 	if err != nil {
+		if errors.Is(err, io.EOF) {
+			if uerr := upstreamErr.Load(); uerr != nil && *uerr != nil {
+				return 0, fmt.Errorf("http read: %w (upstream: %v)", err, *uerr)
+			}
+		}
 		return 0, fmt.Errorf("http read: %w", err)
 	}
 	if !strings.HasPrefix(line, "HTTP/") {

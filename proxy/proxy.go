@@ -242,7 +242,7 @@ func Run(ctx context.Context, cfg *config.Config, opts Options, ready chan<- Rea
 
 		go func() {
 			defer func() { <-sem }()
-			handleConnection(runCtx, incomingSock, cfg, interfaceIPv4, pool, fakeInjector, switcher, opts)
+			handleConnection(runCtx, incomingSock, cfg, interfaceIPv4, pool, fakeInjector, switcher, opts, nil)
 		}()
 	}
 }
@@ -292,10 +292,11 @@ func handleConnectionToIP(
 	pool *fakeTemplatePool,
 	fakeInjector injection.TCPInjector,
 	opts Options,
+	upstreamErr *atomic.Pointer[error],
 ) {
 	// Pin a single-IP selector with failover disabled so probes test targetIP exclusively.
 	pinned := newIPSelector([]string{targetIP}, false, false, opts.logger(), true)
-	handleConnection(ctx, incomingSock, cfg, interfaceIPv4, pool, fakeInjector, pinned, opts)
+	handleConnection(ctx, incomingSock, cfg, interfaceIPv4, pool, fakeInjector, pinned, opts, upstreamErr)
 }
 
 func handleConnection(
@@ -307,6 +308,7 @@ func handleConnection(
 	fakeInjector injection.TCPInjector,
 	switcher *ipSelector,
 	opts Options,
+	upstreamErr *atomic.Pointer[error],
 ) {
 	logger := opts.logger()
 	var (
@@ -484,6 +486,7 @@ func handleConnection(
 		}
 	}
 	var onResult func(ok bool)
+	var onLiveSuccess func()
 	if switcher != nil {
 		onResult = func(ok bool) {
 			if ok {
@@ -492,15 +495,19 @@ func handleConnection(
 				switcher.RecordFailure(usedIP)
 			}
 		}
+		onLiveSuccess = func() {
+			switcher.RecordLiveSuccess(usedIP)
+		}
 	}
 
-	relayWithOptionalHRR(incomingSock, outgoingSock, needFragment, opts, logger, onResult)
+	relayWithOptionalHRR(incomingSock, outgoingSock, needFragment, opts, logger, onResult, onLiveSuccess, upstreamErr)
 }
 
-func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, opts Options, logger *log.Logger, onHandshakeResult func(ok bool)) {
+func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, opts Options, logger *log.Logger, onHandshakeResult func(ok bool), onLiveSuccess func(), upstreamErr *atomic.Pointer[error]) {
 	var isHRR bool
 	var isAlert bool
 	var isTruncated bool
+	var validServerHello bool
 	if checkHRR {
 		prefix, perr := peekServerHelloPrefix(outgoingSock, firstClientHelloTimeout)
 		if len(prefix) == 0 && perr != nil {
@@ -519,14 +526,24 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 				return
 			}
 			isHRR = packet.IsHelloRetryRequest(prefix)
+			validServerHello = prefix[0] == 22 && len(prefix) >= 43 && prefix[5] == 2 && !isHRR && !isAlert && !isTruncated
 		}
 	}
 	if !isHRR && !isAlert && !isTruncated && onHandshakeResult != nil {
 		onHandshakeResult(true)
 	}
+	var liveRecorded atomic.Bool
+	recordLiveOnce := func() {
+		if onLiveSuccess != nil && liveRecorded.CompareAndSwap(false, true) {
+			onLiveSuccess()
+		}
+	}
+	if validServerHello {
+		recordLiveOnce()
+	}
 
 	type halfCloser interface{ CloseWrite() error }
-	var serverDone, clientDone atomic.Bool
+	var serverDone, clientDone, hrrFailed atomic.Bool
 	done := make(chan struct{}, 2)
 	go func() {
 		defer func() { done <- struct{}{} }()
@@ -536,6 +553,7 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 				onHandshakeResult(ok)
 			}
 			if !ok {
+				hrrFailed.Store(true)
 				clientDone.Store(true)
 				if hc, ok := outgoingSock.(halfCloser); ok {
 					_ = hc.CloseWrite()
@@ -544,7 +562,7 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 				return
 			}
 		}
-		relay(outgoingSock, incomingSock, "client->server", &serverDone, opts.Quiet, logger)
+		_, _ = relay(outgoingSock, incomingSock, "client->server", &serverDone, opts.Quiet, logger)
 		clientDone.Store(true)
 		if hc, ok := outgoingSock.(halfCloser); ok {
 			_ = hc.CloseWrite()
@@ -553,12 +571,26 @@ func relayWithOptionalHRR(incomingSock, outgoingSock net.Conn, checkHRR bool, op
 	}()
 	go func() {
 		defer func() { done <- struct{}{} }()
-		relay(incomingSock, outgoingSock, "server->client", &clientDone, opts.Quiet, logger)
+		n, rerr := relay(incomingSock, outgoingSock, "server->client", &clientDone, opts.Quiet, logger)
+		// Record live traffic only when enough server bytes flowed to rule out
+		// a bare 7-byte TLS Alert, and never when HRR/peek already flagged failure.
+		if n >= 43 && !isAlert && !isTruncated && !hrrFailed.Load() && (!checkHRR || validServerHello || isHRR) {
+			recordLiveOnce()
+		}
+		if rerr != nil && upstreamErr != nil {
+			kind := classifyRelayErr(rerr)
+			if kind != "" && !(kind == "timeout" && clientDone.Load()) {
+				errCopy := rerr
+				upstreamErr.CompareAndSwap(nil, &errCopy)
+			}
+		}
 		serverDone.Store(true)
 		if hc, ok := incomingSock.(halfCloser); ok {
 			_ = hc.CloseWrite()
+			_ = incomingSock.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
+		} else {
+			_ = incomingSock.SetReadDeadline(time.Now())
 		}
-		_ = incomingSock.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
 	}()
 
 	<-done
@@ -605,7 +637,11 @@ func forwardHRRClientHello2(incomingSock, outgoingSock net.Conn, serverDone *ato
 	_ = incomingSock.SetReadDeadline(time.Now().Add(firstClientHelloTimeout))
 	defer func() {
 		if serverDone != nil && serverDone.Load() {
-			_ = incomingSock.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
+			if _, ok := incomingSock.(interface{ CloseWrite() error }); ok {
+				_ = incomingSock.SetReadDeadline(time.Now().Add(halfCloseDrainTimeout))
+			} else {
+				_ = incomingSock.SetReadDeadline(time.Now())
+			}
 			return
 		}
 		_ = incomingSock.SetReadDeadline(time.Time{})
@@ -807,16 +843,17 @@ func nonEmptyFragments(frags [][]byte) int {
 	return n
 }
 
-func relay(dst, src net.Conn, dir string, peerDone *atomic.Bool, quiet bool, logger *log.Logger) {
+func relay(dst, src net.Conn, dir string, peerDone *atomic.Bool, quiet bool, logger *log.Logger) (int64, error) {
 	n, err := io.Copy(dst, src)
 	if quiet || err == nil || logger == nil {
-		return
+		return n, err
 	}
 	kind := classifyRelayErr(err)
 	if kind == "" || (kind == "timeout" && peerDone != nil && peerDone.Load()) {
-		return
+		return n, err
 	}
 	logger.Printf("relay %s: %s after %d bytes", dir, kind, n)
+	return n, err
 }
 
 func classifyRelayErr(err error) string {

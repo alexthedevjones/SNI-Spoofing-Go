@@ -1,11 +1,16 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log"
+	"net"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -67,6 +72,7 @@ func TestIPSelector_ActiveProbingSkipsBrokenStandbyAndEnforcesHysteresisAndThrot
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	sel := newIPSelector([]string{"104.1.1.1", "104.1.1.2", "104.1.1.3"}, true, true, log.New(io.Discard, "", 0), true)
 	sel.now = func() time.Time { return now }
+	sel.probeRetryDelay = 0
 
 	// Active probing mode signals triggerCh instead of passively switching on live failures.
 	for i := 0; i < passiveFailureThreshold; i++ {
@@ -92,8 +98,13 @@ func TestIPSelector_ActiveProbingSkipsBrokenStandbyAndEnforcesHysteresisAndThrot
 		}
 	}
 
-	// Hard failure on IP #1 should skip broken IP #2 and promote spoof-verified IP #3.
-	if !sel.tryPromoteStandby(context.Background(), "104.1.1.1", true, 0, 2*time.Second, probe) {
+	// Hard failure with bypassDwell on IP #1 should skip broken IP #2 and promote spoof-verified IP #3.
+	if !sel.tryPromoteStandby(context.Background(), switchRequest{
+		curIP:       "104.1.1.1",
+		hardFail:    true,
+		bypassDwell: true,
+		maxLatency:  2 * time.Second,
+	}, probe) {
 		t.Fatalf("expected promotion to 104.1.1.3")
 	}
 	if got := sel.Current(); got != "104.1.1.3" {
@@ -106,7 +117,12 @@ func TestIPSelector_ActiveProbingSkipsBrokenStandbyAndEnforcesHysteresisAndThrot
 		calls++
 		return 50 * time.Millisecond, nil
 	}
-	if sel.tryPromoteStandby(context.Background(), "104.1.1.3", true, 0, 2*time.Second, countingProbe) {
+	if sel.tryPromoteStandby(context.Background(), switchRequest{
+		curIP:       "104.1.1.3",
+		hardFail:    true,
+		bypassDwell: true,
+		maxLatency:  2 * time.Second,
+	}, countingProbe) {
 		t.Fatalf("expected sweep throttled within minStandbySweepInterval")
 	}
 	if calls != 0 {
@@ -118,17 +134,225 @@ func TestIPSelector_ActiveProbingSkipsBrokenStandbyAndEnforcesHysteresisAndThrot
 		t.Fatalf("expected stale Promote to return false")
 	}
 
-	// Latency-only switch blocked during hysteresis cooldown even after sweep throttle passes.
+	// Periodic hardFail (bypassDwell=false) is also blocked during dwell cooldown.
 	now = now.Add(minStandbySweepInterval + time.Second)
-	if sel.tryPromoteStandby(context.Background(), "104.1.1.3", false, 2500*time.Millisecond, 2*time.Second, countingProbe) {
+	if sel.tryPromoteStandby(context.Background(), switchRequest{
+		curIP:       "104.1.1.3",
+		hardFail:    true,
+		bypassDwell: false,
+		maxLatency:  2 * time.Second,
+	}, countingProbe) {
+		t.Fatalf("expected periodic hardFail switch blocked during dwell cooldown")
+	}
+
+	// Latency-only switch blocked during hysteresis cooldown even after sweep throttle passes.
+	if sel.tryPromoteStandby(context.Background(), switchRequest{
+		curIP:       "104.1.1.3",
+		hardFail:    false,
+		bypassDwell: false,
+		curLat:      2500 * time.Millisecond,
+		maxLatency:  2 * time.Second,
+	}, countingProbe) {
 		t.Fatalf("expected latency switch blocked during hysteresis cooldown")
 	}
 
 	// After hysteresis cooldown expires, a meaningfully faster standby should be promoted.
 	now = now.Add(switchHysteresisCooldown + time.Second)
-	if !sel.tryPromoteStandby(context.Background(), "104.1.1.3", false, 2500*time.Millisecond, 2*time.Second, countingProbe) {
+	if !sel.tryPromoteStandby(context.Background(), switchRequest{
+		curIP:       "104.1.1.3",
+		hardFail:    false,
+		bypassDwell: false,
+		curLat:      2500 * time.Millisecond,
+		maxLatency:  2 * time.Second,
+	}, countingProbe) {
 		t.Fatalf("expected latency switch after hysteresis cooldown")
 	}
+}
+
+func TestIPSelector_ProbeWithRetryAbsorbsTransientErrorAndSkipsCertErr(t *testing.T) {
+	sel := newIPSelector([]string{"104.1.1.1", "104.1.1.2"}, true, true, log.New(io.Discard, "", 0), true)
+	sel.probeRetryDelay = 5 * time.Millisecond
+
+	var attempts atomic.Int32
+	lat, err, preempted := sel.probeWithRetry(context.Background(), "104.1.1.1", func(_ context.Context, _ string) (time.Duration, error) {
+		if attempts.Add(1) == 1 {
+			return 0, errors.New("http read: EOF")
+		}
+		return 120 * time.Millisecond, nil
+	}, true)
+	if err != nil || preempted || lat != 120*time.Millisecond || attempts.Load() != 2 {
+		t.Fatalf("retry should absorb single EOF: lat=%v err=%v preempted=%v attempts=%d", lat, err, preempted, attempts.Load())
+	}
+
+	// Deterministic certificate verification errors should not retry.
+	var certAttempts atomic.Int32
+	_, err, _ = sel.probeWithRetry(context.Background(), "104.1.1.1", func(_ context.Context, _ string) (time.Duration, error) {
+		certAttempts.Add(1)
+		return 0, &tls.CertificateVerificationError{Err: errors.New("bad cert")}
+	}, false)
+	if err == nil || certAttempts.Load() != 1 {
+		t.Fatalf("cert error should not retry: err=%v attempts=%d", err, certAttempts.Load())
+	}
+}
+
+func TestIPSelector_ProbeWithRetryPreemptedByLiveTrigger(t *testing.T) {
+	sel := newIPSelector([]string{"104.1.1.1", "104.1.1.2"}, true, true, log.New(io.Discard, "", 0), true)
+	sel.probeRetryDelay = 2 * time.Second
+
+	firstDone := make(chan struct{})
+	var attempts atomic.Int32
+	done := make(chan bool, 1)
+	go func() {
+		_, _, preempted := sel.probeWithRetry(context.Background(), "104.1.1.1", func(_ context.Context, _ string) (time.Duration, error) {
+			if attempts.Add(1) == 1 {
+				close(firstDone)
+			}
+			return 0, errors.New("http read: EOF")
+		}, true)
+		done <- preempted
+	}()
+
+	<-firstDone
+	for i := 0; i < passiveFailureThreshold; i++ {
+		sel.RecordFailure("104.1.1.1")
+	}
+
+	select {
+	case preempted := <-done:
+		if !preempted {
+			t.Fatal("expected probeWithRetry to be preempted by triggerCh")
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("expected 1 probe attempt when preempted, got %d", attempts.Load())
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("probeWithRetry was not preempted promptly by triggerCh")
+	}
+}
+
+func TestIPSelector_LiveTrafficWeightingAndThreshold(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	sel := newIPSelector([]string{"104.1.1.1", "104.1.1.2"}, true, true, log.New(io.Discard, "", 0), true)
+	sel.now = func() time.Time { return now }
+
+	interval := 60 * time.Second
+	if got := sel.probeFailureThreshold("104.1.1.1", interval); got != 2 {
+		t.Fatalf("without live traffic threshold = %d, want 2", got)
+	}
+
+	sel.RecordLiveSuccess("104.1.1.1")
+	if got := sel.probeFailureThreshold("104.1.1.1", interval); got != 3 {
+		t.Fatalf("with fresh live traffic threshold = %d, want 3", got)
+	}
+
+	// Pending live failure lowers threshold back to 2.
+	sel.RecordFailure("104.1.1.1")
+	if got := sel.probeFailureThreshold("104.1.1.1", interval); got != 2 {
+		t.Fatalf("with pending live failure threshold = %d, want 2", got)
+	}
+
+	// Clearing live failure restores threshold 3 while still within interval.
+	sel.RecordSuccess("104.1.1.1")
+	if got := sel.probeFailureThreshold("104.1.1.1", interval); got != 3 {
+		t.Fatalf("after clearing failure threshold = %d, want 3", got)
+	}
+
+	// Stale live traffic beyond interval returns threshold 2.
+	now = now.Add(interval + time.Second)
+	if got := sel.probeFailureThreshold("104.1.1.1", interval); got != 2 {
+		t.Fatalf("with stale live traffic threshold = %d, want 2", got)
+	}
+}
+
+func TestIPSelector_PeriodicProbeSuccessDoesNotWipeLiveFailures(t *testing.T) {
+	sel := newIPSelector([]string{"104.1.1.1", "104.1.1.2"}, true, true, log.New(io.Discard, "", 0), true)
+	sel.probeRetryDelay = 0
+
+	// Record 2 live failures (1 shy of triggering failover).
+	sel.RecordFailure("104.1.1.1")
+	sel.RecordFailure("104.1.1.1")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	probed := make(chan struct{}, 4)
+	go sel.runAutoSwitchLoop(ctx, 15*time.Millisecond, 2*time.Second, func(_ context.Context, _ string) (time.Duration, error) {
+		select {
+		case probed <- struct{}{}:
+		default:
+		}
+		return 50 * time.Millisecond, nil
+	})
+
+	// Wait for at least one periodic probe to succeed.
+	select {
+	case <-probed:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for periodic probe")
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	// 3rd live failure should still trigger failover to 104.1.1.2 because periodic probe did not wipe failCounts.
+	sel.RecordFailure("104.1.1.1")
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if sel.Current() == "104.1.1.2" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("expected active IP to switch to 104.1.1.2 after 3rd live failure, still %q", sel.Current())
+}
+
+func TestIPSelector_BadProbesLogClamped(t *testing.T) {
+	var buf bytes.Buffer
+	var logMu sync.Mutex
+	logger := log.New(&lockedWriter{mu: &logMu, w: &buf}, "", 0)
+
+	sel := newIPSelector([]string{"104.1.1.1", "104.1.1.2"}, true, true, logger, false)
+	sel.probeRetryDelay = 0
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var ticks atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sel.runAutoSwitchLoop(ctx, 10*time.Millisecond, 2*time.Second, func(_ context.Context, ip string) (time.Duration, error) {
+			if ip == "104.1.1.1" && ticks.Add(1) >= 8 {
+				cancel()
+			}
+			return 0, errors.New("http read: EOF")
+		})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runAutoSwitchLoop did not stop")
+	}
+
+	logMu.Lock()
+	out := buf.String()
+	logMu.Unlock()
+	if strings.Contains(out, "(3/2)") || strings.Contains(out, "(4/2)") {
+		t.Fatalf("expected clamped badProbes display, got logs:\n%s", out)
+	}
+	if !strings.Contains(out, "(2/2)") {
+		t.Fatalf("expected (2/2) log entry, got logs:\n%s", out)
+	}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
 
 func TestIPSelector_ConcurrentAccess(t *testing.T) {
@@ -141,13 +365,64 @@ func TestIPSelector_ConcurrentAccess(t *testing.T) {
 			for i := 0; i < 100; i++ {
 				ip := sel.Current()
 				_ = sel.OrderedCandidates()
-				if (i+id)%3 == 0 {
+				_ = sel.probeFailureThreshold(ip, 60*time.Second)
+				switch (i + id) % 3 {
+				case 0:
 					sel.RecordFailure(ip)
-				} else {
+				case 1:
 					sel.RecordSuccess(ip)
+				default:
+					sel.RecordLiveSuccess(ip)
 				}
 			}
 		}(g)
 	}
 	wg.Wait()
+}
+
+type errOnReadConn struct {
+	net.Conn
+	err error
+}
+
+func (c *errOnReadConn) Read(_ []byte) (int, error) {
+	return 0, c.err
+}
+
+func TestRelayWithOptionalHRR_SurfacesUpstreamErrAndLiveSuccess(t *testing.T) {
+	clientSide, proxyIn := net.Pipe()
+	proxyOut, serverSide := net.Pipe()
+	defer clientSide.Close()
+	defer proxyIn.Close()
+	defer proxyOut.Close()
+	defer serverSide.Close()
+
+	wantErr := errors.New("connection reset by peer")
+	var upstreamErr atomic.Pointer[error]
+	var liveCalled atomic.Bool
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		relayWithOptionalHRR(proxyIn, &errOnReadConn{Conn: proxyOut, err: wantErr}, false, Options{Quiet: true}, nil, nil, func() {
+			liveCalled.Store(true)
+		}, &upstreamErr)
+	}()
+
+	start := time.Now()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("relayWithOptionalHRR stalled on non-halfCloser net.Pipe()")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("expected immediate unblock on net.Pipe(), took %v", elapsed)
+	}
+	if liveCalled.Load() {
+		t.Fatal("onLiveSuccess should not be called when 0 server bytes were relayed")
+	}
+	got := upstreamErr.Load()
+	if got == nil || *got == nil || !errors.Is(*got, wantErr) {
+		t.Fatalf("upstreamErr = %v, want %v", got, wantErr)
+	}
 }
